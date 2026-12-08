@@ -61,7 +61,17 @@ LLM score ≥7 still requires async friendliness + CN/Worldwide viability + ongo
 | `cn_insight` | Exactly 2 plain Chinese sentences (what they do + missing firefighting skill) |
 | `cold_email_draft` | `Subject:` + 3 US-style sentences (pain → US-client/0-to-1 trust → GitHub CTA + 15-min ask) |
 
-**Not in Step 1:** `seen_jobs.json` dedupe, GitHub Actions 08:00 CST, Feishu/Telegram push.
+**Not in Step 1:** `seen_jobs.json` dedupe, Feishu/Telegram push.
+
+### Morning GitHub Action
+
+`.github/workflows/morning-digests.yml` runs daily at **08:00 Asia/Shanghai** (`cron: 0 0 * * *` UTC) and on `workflow_dispatch`:
+
+1. `python3 scout.py` → `digests/digest_YYYY-MM-DD.md`
+2. `python3 bounty_scout.py` → `digests/bounty_YYYY-MM-DD.md`
+3. Commits and pushes any new/changed files under `digests/`
+
+Repo secrets (optional unless you want LLM scoring): `OPENAI_API_KEY` or `ASYNCSCOUT_API_KEY`, plus optional `OPENAI_BASE_URL`, `ASYNCSCOUT_MODEL`, `ASYNCSCOUT_GITHUB`, `CUSTOM_BOUNTY_RSS`. Without an API key both scripts fall back to heuristic mode so the commit still lands.
 
 ## Bounty digest (`bounty_scout.py`)
 
@@ -70,7 +80,7 @@ Parallel morning path for **$1k–$5k+ 0-to-1 delivery gigs** (AI Agent/workflow
 | Stage | Behavior |
 |-------|----------|
 | Ingest | HN Freelancer (Algolia client posts across recent monthly threads) + Reddit `r/forhire` / `r/freelance_forhire` / `r/SideProject` `.json` (arctic-shift mirror fallback if Reddit 403) + optional `CUSTOM_BOUNTY_RSS` |
-| Filter | Drop seekers / US·UK·EU-only / on-site / W2·SSN / equity-only / sub-$1k or <$40/hr / >14d stale; soft-cap CSS polish · WP/Shopify installs · data-entry |
+| Filter | Drop seekers / SideProject show-offs (no hire signal) / US·UK·EU-only / on-site / W2·SSN / equity-only / sub-$1k or <$40/hr (deposits & weekly×duration aware) / comment age >14d (not story age); soft-cap CSS polish · WP/Shopify installs · data-entry |
 | LLM | `score`, `estimated_budget`, `clarity_level`, `contact_info`, `cn_insight`, `proposal_draft` |
 | Keep | Score **≥ 7** |
 | Output | `digests/bounty_YYYY-MM-DD.md` |
@@ -92,6 +102,7 @@ Same `OPENAI_*` / `ASYNCSCOUT_*` env vars as `scout.py`. Optional: `CUSTOM_BOUNT
 AsyncScout/
 ├── scout.py           # remote USD Step 1 pipeline (stdlib)
 ├── bounty_scout.py    # freelance/bounty digest (stdlib)
+├── .github/workflows/ # morning digests cron (08:00 Asia/Shanghai)
 ├── requirements.txt   # no runtime deps
 ├── .env.example       # LLM + optional GitHub CTA + RSS
 ├── digests/           # digest_*.md / bounty_*.md outputs
