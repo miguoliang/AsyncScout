@@ -29,12 +29,24 @@ This is not a “spray the ATS” job board scraper. It compresses first-hand re
 4. **Cold outreach over ATS** — structured contact path + US-style short email with GitHub CTA.
 5. **Zero bloat** — one Python file for Step 1. Dedupe, GitHub Actions, and push notifications are Step 2.
 
+### Hard filters after Dec 2026 calibration
+
+Reject (or soft-cap ≤6 before morning send) patterns that burned review time on geo-locked / closed / founding-trap false positives — see mission above:
+
+- **Geo** — Americas/Europe remote windows, US/Canada/EU/UK/AU-only stacks, country allowlists / “N eligible countries” / “Somewhere else” without China·Worldwide·Asia
+- **Stale / closed** — past apply-by deadlines (Asia/Shanghai run day); HN “role is now closed” replies mapped to the hiring post
+- **Sync** — `Nh CET/EST overlap` floors (including `2h CET overlap`) that break UTC+8 PT/Async
+- **Founding funnel** — Founding Engineer + unpaid PR-as-application + sync/FT ownership traps
+- **Cashflow soft-cap** — opaque “up to $X/hr” trainer platforms, batch/task settlement, delayed start (>~30d), one-shot pen-test/infra
+
+LLM score ≥7 still requires async friendliness + CN/Worldwide viability + ongoing Contract/PT cashflow fit.
+
 ## Step 1 pipeline
 
 | Stage | Behavior |
 |-------|----------|
 | Ingest | HN Algolia (latest Who is hiring? top-level comments with remote signal) + WWR Programming RSS + RemoteOK API |
-| Filter | Geo/sync blacklist; boost Contract / PT / Async / Worldwide / 0-to-1 / AI |
+| Filter | Geo/sync/closed/founding-trap blacklist + soft cashflow caps; boost Contract / PT / Async / Worldwide / 0-to-1 / AI |
 | LLM | OpenAI-compatible JSON: `score`, `engagement_mode`, `contact_info`, `cn_insight`, `cold_email_draft` |
 | Keep | Score **≥ 7** |
 | Output | `digests/digest_YYYY-MM-DD.md` |
@@ -43,7 +55,7 @@ This is not a “spray the ATS” job board scraper. It compresses first-hand re
 
 | Field | Meaning |
 |-------|---------|
-| `score` | 1–10: async friendliness + 0-to-1 match + contract flexibility |
+| `score` | 1–10: async + 0-to-1 + contract flexibility + CN geo viability + cashflow continuity (≥7 only if all fit) |
 | `engagement_mode` | `Contract` / `Part-time` / `Full-time` / `Async` |
 | `contact_info` | Email or apply URL |
 | `cn_insight` | Exactly 2 plain Chinese sentences (what they do + missing firefighting skill) |
@@ -89,6 +101,9 @@ cp .env.example .env
 ```bash
 # Hard-filter stats only (no LLM)
 python3 scout.py --filter-report
+
+# Offline Clera/StaysUp/Akademeia calibration fixtures
+python3 scout.py --self-test
 
 # Full run → digests/digest_YYYY-MM-DD.md
 python3 scout.py
