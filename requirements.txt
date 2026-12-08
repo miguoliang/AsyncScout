@@ -1,0 +1,4 @@
+# AsyncScout Phase 1 uses the Python standard library only.
+# Optional: install nothing. Python 3.10+ required.
+# If you prefer the official SDK later, uncomment:
+# openai>=1.40.0
