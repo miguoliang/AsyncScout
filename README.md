@@ -69,7 +69,7 @@ Parallel morning path for **$1k–$5k+ 0-to-1 delivery gigs** (AI Agent/workflow
 
 | Stage | Behavior |
 |-------|----------|
-| Ingest | HN Freelancer (Algolia client posts) + Reddit `r/forhire` / `r/freelance_forhire` / `r/SideProject` `.json` + optional `CUSTOM_BOUNTY_RSS` |
+| Ingest | HN Freelancer (Algolia client posts across recent monthly threads) + Reddit `r/forhire` / `r/freelance_forhire` / `r/SideProject` `.json` (arctic-shift mirror fallback if Reddit 403) + optional `CUSTOM_BOUNTY_RSS` |
 | Filter | Drop seekers / US·UK·EU-only / on-site / W2·SSN / equity-only / sub-$1k or <$40/hr / >14d stale; soft-cap CSS polish · WP/Shopify installs · data-entry |
 | LLM | `score`, `estimated_budget`, `clarity_level`, `contact_info`, `cn_insight`, `proposal_draft` |
 | Keep | Score **≥ 7** |
@@ -83,6 +83,8 @@ python3 bounty_scout.py --heuristic --sources hn,reddit
 ```
 
 Same `OPENAI_*` / `ASYNCSCOUT_*` env vars as `scout.py`. Optional: `CUSTOM_BOUNTY_RSS`.
+
+**Reddit note:** Public `reddit.com/.../*.json` often returns **HTTP 403 Blocked** from datacenter / cloud egress even with a compliant `platform:app:version (by /u/…)` User-Agent. Local residential IPs may succeed. `bounty_scout.py` retries `www`/`old.reddit.com`, then falls back to the OAuth-free [arctic-shift](https://arctic-shift.photon-reddit.com/) post search mirror (still filtered by the same hard rules). Prefer official JSON when it works; the mirror is a best-effort workaround, not an API partner.
 
 ## File layout
 
@@ -100,7 +102,7 @@ AsyncScout/
 ## Requirements
 
 - Python 3.10+
-- Network access to `hn.algolia.com`, `weworkremotely.com`, `remoteok.com`
+- Network access to `hn.algolia.com`, `weworkremotely.com`, `remoteok.com` (bounty path also uses `reddit.com` or arctic-shift mirror)
 - OpenAI-compatible API key for real scoring
 
 ## Environment variables

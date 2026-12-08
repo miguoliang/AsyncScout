@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,7 +28,38 @@ from zoneinfo import ZoneInfo
 ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
 HN_ITEM_URL = "https://news.ycombinator.com/item?id={}"
 REDDIT_SUBS = ("forhire", "freelance_forhire", "SideProject")
-USER_AGENT = "AsyncScoutBounty/0.1 (+https://github.com/miguoliang/AsyncScout; bounty digest)"
+# Reddit prefers <platform>:<app>:<version> (by /u/name); datacenter IPs often still 403.
+USER_AGENT = "linux:asyncscout-bounty:0.2 (by /u/miguoliang; +https://github.com/miguoliang/AsyncScout)"
+REDDIT_JSON_HOSTS = (
+    "https://www.reddit.com",
+    "https://old.reddit.com",
+)
+# OAuth-free public mirror used when reddit.com returns 403 (common on cloud/datacenter egress).
+REDDIT_MIRROR_SEARCH = "https://arctic-shift.photon-reddit.com/api/posts/search"
+HN_CLIENT_HEADER = re.compile(
+    r"^\s*(?:\*\*|__)?\s*(?:"
+    r"seeking\s+freelancer|seeking\s+freelancers|seeking\s+dev(?:eloper)?s?|"
+    r"seeking\s+contractor|looking\s+to\s+hire|looking\s+for\s+(?:a\s+)?"
+    r"(?:freelancer|developer|engineer|contractor)|\[hiring\])\b",
+    re.I,
+)
+HN_SEEKER_HEADER = re.compile(
+    r"^\s*(?:\*\*|__)?\s*(?:seeking\s+work|available\s+for\s+hire|\[for\s*hire\]|\[hire\s*me\])\b",
+    re.I,
+)
+HN_CLIENT_BODY = re.compile(
+    r"(?:"
+    r"seeking\s+freelancer|seeking\s+freelancers|seeking\s+dev(?:eloper)?s?|"
+    r"looking\s+to\s+hire|looking\s+for\s+(?:a\s+)?(?:freelancer|developer|engineer|contractor)|"
+    r"\[hiring\]|need(?:s)?\s+(?:a\s+)?(?:freelancer|developer|engineer|dev)\b|"
+    r"hire\s+(?:a\s+)?(?:freelancer|developer|engineer|dev)\b"
+    r")",
+    re.I,
+)
+HN_SEEKER_BODY = re.compile(
+    r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]|\[hire\s*me\]",
+    re.I,
+)
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -161,8 +193,18 @@ class ScoredBounty:
     proposal_draft: str
 
 
+def default_http_headers(*, json_accept: bool = False) -> dict[str, str]:
+    hdrs = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "application/json" if json_accept else "*/*",
+        "Connection": "close",
+    }
+    return hdrs
+
+
 def http_get_bytes(url: str, timeout: float = 45.0, headers: dict[str, str] | None = None) -> bytes:
-    hdrs = {"User-Agent": USER_AGENT}
+    hdrs = default_http_headers(json_accept=url.rstrip("/").endswith(".json") or "raw_json=" in url)
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
@@ -179,6 +221,13 @@ def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], t
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _is_reddit_block(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 403, 429, 503}:
+        return True
+    msg = str(exc).lower()
+    return "blocked" in msg or "forbidden" in msg
 
 
 def strip_html(raw: str) -> str:
@@ -485,26 +534,35 @@ def closed_top_level_ids(hits: list[dict[str, Any]], story_id: str) -> set[str]:
 
 
 def is_hn_client_post(text: str) -> bool:
-    """HN Freelancer threads mix SEEKING WORK and SEEKING FREELANCER — keep client side."""
-    low = text.lower()
-    if re.search(r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]", low):
-        # Explicit client header wins when both appear (rare).
-        if re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]", low):
-            # Prefer the first header cue.
-            work_pos = re.search(r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]", low)
-            hire_pos = re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]", low)
-            if work_pos and hire_pos and hire_pos.start() < work_pos.start():
-                return True
-            return False
+    """HN Freelancer threads mix SEEKING WORK and SEEKING FREELANCER — keep client side.
+
+    Prefer the leading monthly-thread header. Do not treat generic seeker bios that
+    merely mention project/MVP/budget as client demand.
+    """
+    cleaned = strip_html(text or "").strip()
+    if not cleaned:
         return False
-    if re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]|need(?:s)?\s+a\s+(?:dev|freelancer)", low):
+    first_line = cleaned.split("\n", 1)[0].strip()
+    if HN_CLIENT_HEADER.search(first_line) or HN_CLIENT_HEADER.search(cleaned):
+        # Client header wins unless a seeker header appears earlier on the same line/body.
+        client_at = HN_CLIENT_HEADER.search(cleaned)
+        seeker_at = HN_SEEKER_HEADER.search(cleaned) or HN_SEEKER_BODY.search(cleaned)
+        if client_at and seeker_at and seeker_at.start() < client_at.start():
+            return False
         return True
-    # Default: short seeker bios vs project briefs — require hire-ish language.
-    return bool(re.search(r"\bhire\b|\bbudget\b|\bproject\b|\bmvp\b|\bfixed\b", low))
+    if HN_SEEKER_HEADER.search(first_line) or HN_SEEKER_HEADER.search(cleaned):
+        return False
+    if HN_SEEKER_BODY.search(cleaned):
+        client_at = HN_CLIENT_BODY.search(cleaned)
+        seeker_at = HN_SEEKER_BODY.search(cleaned)
+        if client_at and seeker_at and client_at.start() < seeker_at.start():
+            return True
+        return False
+    # No explicit header: keep only clear hire/client phrasing (not bare "project").
+    return bool(HN_CLIENT_BODY.search(cleaned))
 
 
-def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
-    story = find_latest_freelancer_thread()
+def _hn_posts_from_thread(story: dict[str, Any]) -> list[BountyPost]:
     story_id = str(story["objectID"])
     hits = fetch_thread_comments(story_id)
     closed_ids = closed_top_level_ids(hits, story_id)
@@ -534,28 +592,77 @@ def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
                 meta=meta,
             )
         )
+    return posts
+
+
+def find_recent_freelancer_threads(limit: int = 4) -> list[dict[str, Any]]:
+    """Return newest Ask HN Freelancer? stories (latest first)."""
+    params = urllib.parse.urlencode(
+        {
+            "query": "Freelancer Seeking freelancer",
+            "tags": "story,ask_hn",
+            "hitsPerPage": "30",
+        }
+    )
+    data = http_get_json(f"{ALGOLIA_SEARCH}?{params}")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for hit in data.get("hits", []):
+        title = hit.get("title") or ""
+        low = title.lower()
+        if "who wants to be hired" in low or "who is hiring" in low:
+            continue
+        if not (re.search(r"freelancer\?", low) or re.search(r"seeking\s+freelancer", low)):
+            continue
+        oid = str(hit.get("objectID") or "")
+        if not oid or oid in seen:
+            continue
+        seen.add(oid)
+        out.append(hit)
+        if len(out) >= limit:
+            break
+    if out:
+        return out
+    return [find_latest_freelancer_thread()]
+
+
+def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
+    """Ingest client posts from the latest Freelancer thread plus a few prior months.
+
+    Recent months are often seeker-heavy; scanning a short window still respects the
+    14-day hard-filter freshness cut while catching sparse SEEKING FREELANCER posts.
+    """
+    threads = find_recent_freelancer_threads(limit=4)
+    story = threads[0]
+    posts: list[BountyPost] = []
+    seen: set[str] = set()
+    for thread in threads:
+        for post in _hn_posts_from_thread(thread):
+            if post.object_id in seen:
+                continue
+            seen.add(post.object_id)
+            posts.append(post)
     return story, posts
 
 
-def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
-    url = f"https://www.reddit.com/r/{subreddit}/new.json?limit={limit}&raw_json=1"
-    data = http_get_json(url)
-    children = (((data or {}).get("data") or {}).get("children")) or []
+def _reddit_created_at(created: Any) -> str:
+    if created is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(created), tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return str(created)
+
+
+def _reddit_posts_from_listing_rows(rows: list[dict[str, Any]], subreddit: str) -> list[BountyPost]:
     posts: list[BountyPost] = []
-    for child in children:
-        row = child.get("data") or {}
+    for row in rows:
         if row.get("stickied"):
             continue
         title = str(row.get("title") or "")
         body = strip_html(str(row.get("selftext") or ""))
         text = f"{title}\n\n{body}".strip()
-        created = row.get("created_utc")
-        created_at = ""
-        if created is not None:
-            try:
-                created_at = datetime.fromtimestamp(float(created), tz=timezone.utc).isoformat()
-            except (TypeError, ValueError, OSError, OverflowError):
-                created_at = str(created)
+        created_at = _reddit_created_at(row.get("created_utc"))
         permalink = str(row.get("permalink") or "")
         link = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else str(row.get("url") or "")
         posts.append(
@@ -571,6 +678,85 @@ def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
             )
         )
     return posts
+
+
+def _ingest_reddit_official(subreddit: str, limit: int) -> list[BountyPost]:
+    last_exc: Exception | None = None
+    for host in REDDIT_JSON_HOSTS:
+        url = f"{host}/r/{subreddit}/new.json?limit={limit}&raw_json=1"
+        try:
+            data = http_get_json(
+                url,
+                headers={
+                    **default_http_headers(json_accept=True),
+                    "Accept": "application/json, text/plain, */*",
+                },
+            )
+            children = (((data or {}).get("data") or {}).get("children")) or []
+            rows = [child.get("data") or {} for child in children if isinstance(child, dict)]
+            return _reddit_posts_from_listing_rows(rows, subreddit)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if _is_reddit_block(exc):
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+def _ingest_reddit_mirror(subreddit: str, limit: int) -> list[BountyPost]:
+    """OAuth-free arctic-shift mirror — used when reddit.com blocks datacenter egress."""
+    now = int(datetime.now(timezone.utc).timestamp())
+    after = now - FRESHNESS_DAYS * 86400
+    params = urllib.parse.urlencode(
+        {
+            "subreddit": subreddit,
+            "limit": str(min(max(limit, 1), 100)),
+            "after": str(after),
+            "before": str(now),
+            "sort": "desc",
+        }
+    )
+    url = f"{REDDIT_MIRROR_SEARCH}?{params}"
+    headers = default_http_headers(json_accept=True)
+    data: Any = None
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            data = http_get_json(url, headers=headers)
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            # arctic-shift returns 422 Timeout when hammered; back off and retry.
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in {422, 429, 503}:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    if data is None:
+        assert last_exc is not None
+        raise last_exc
+    rows = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        rows = []
+    posts = _reddit_posts_from_listing_rows([r for r in rows if isinstance(r, dict)], subreddit)
+    for post in posts:
+        post.meta["reddit_via"] = "arctic-shift"
+    return posts
+
+
+def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
+    """Fetch r/<sub>/new.json; fall back to arctic-shift if Reddit returns 403/Blocked."""
+    try:
+        return _ingest_reddit_official(subreddit, limit)
+    except Exception as exc:  # noqa: BLE001
+        if not _is_reddit_block(exc):
+            raise
+        print(
+            f"Reddit r/{subreddit}: official .json blocked ({exc}); trying arctic-shift mirror…",
+            file=sys.stderr,
+        )
+        return _ingest_reddit_mirror(subreddit, limit)
 
 
 def _rss_text(el: ET.Element | None) -> str:
@@ -683,7 +869,10 @@ def ingest_and_filter(
             print(f"HN Freelancer ingest failed: {exc}", file=sys.stderr)
 
     if "reddit" in sources:
-        for sub in REDDIT_SUBS:
+        for i, sub in enumerate(REDDIT_SUBS):
+            if i:
+                # Gentle pacing for arctic-shift / Reddit when multiple subs run.
+                time.sleep(0.75)
             try:
                 raw_posts.extend(ingest_reddit(sub))
             except Exception as exc:  # noqa: BLE001
@@ -1005,14 +1194,59 @@ SELF_TEST_FIXTURES: list[tuple[str, str, str, str]] = [
     ),
 ]
 
+# Live HN Freelancer samples (truncated) for is_hn_client_post — June 2026 client + Dec 2026 seeker.
+HN_CLIENT_FIXTURES: list[tuple[str, str, bool]] = [
+    (
+        "hn-client-june-2026",
+        "SEEKING FREELANCER | Remote Stack: Vue3, Ruby+Sinatra, Postgres, Railway, Cloudflare "
+        "We've built a new platform in the electronic music space, currently in limited beta, and we are "
+        "seeking freelancers who love electronic music to help us with design, UI/UX, and infrastructure. "
+        "Please email founder@example.com if this sounds like a fit.",
+        True,
+    ),
+    (
+        "hn-client-looking-to-hire",
+        "Looking to hire a full-stack engineer for a 3-week AI Agent MVP. Worldwide remote. "
+        "Fixed-price milestones. Email: hire@example.com",
+        True,
+    ),
+    (
+        "hn-seeker-dec-2026",
+        "SEEKING WORK | India | Remote Software engineer and close partner to small teams. "
+        "I build the parts of the product people see and use, and the clients I work with tend to keep me around. "
+        "Portfolio: https://example.com/ Email: seeker@example.com",
+        False,
+    ),
+    (
+        "hn-seeker-for-hire-tag",
+        "[For Hire] Available for hire — React/Node freelancer seeking work on MVP projects with budget.",
+        False,
+    ),
+]
+
 
 def run_self_test(*, today: date | None = None) -> int:
-    """Five fixtures: seekers/$300 WP/US-only blocked; AI MVP + idea SaaS keep with proposal strategy."""
+    """Hard-filter fixtures + HN client/seeker header fixtures from live Freelancer samples."""
     today = today or today_shanghai()
     # Fresh timestamps so keepers are not stale-filtered.
     fresh = datetime.now(timezone.utc).isoformat()
     failures: list[str] = []
     results: list[dict[str, Any]] = []
+
+    for name, text, expect_client in HN_CLIENT_FIXTURES:
+        got = is_hn_client_post(text)
+        results.append(
+            {
+                "name": name,
+                "kind": "hn_client",
+                "expect_client": expect_client,
+                "got_client": got,
+            }
+        )
+        if got != expect_client:
+            failures.append(
+                f"{name}: is_hn_client_post expected {expect_client}, got {got}"
+            )
 
     for name, text, expect, expect_clarity in SELF_TEST_FIXTURES:
         title = text.split("\n", 1)[0][:140]
@@ -1086,7 +1320,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--self-test",
         action="store_true",
-        help="Run offline seeker/$300 WP/US-only/AI-MVP/idea-SaaS fixtures and exit",
+        help="Run offline hard-filter + HN client/seeker fixtures and exit",
     )
     p.add_argument("--model", default=None, help="Chat model (default ASYNCSCOUT_MODEL or gpt-4o-mini)")
     p.add_argument("--keep-below", action="store_true", help=f"Include scores <{KEEP_SCORE} in digest (debug)")
