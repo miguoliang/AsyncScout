@@ -33,7 +33,7 @@ This is not a “spray the ATS” job board scraper. It compresses first-hand re
 
 Reject (or soft-cap ≤6 before morning send) patterns that burned review time on geo-locked / closed / founding-trap false positives — see mission above:
 
-- **Geo** — Americas/Europe remote windows, US/Canada/EU/UK/AU-only stacks, country allowlists / “N eligible countries” / “Somewhere else” without China·Worldwide·Asia
+- **Geo** — Americas/Europe remote windows, US/Canada/EU/UK/AU-only stacks, RemoteOK “based in … United States” / region locks, country allowlists / “N eligible countries” / “Somewhere else” without China·Worldwide·Asia
 - **Stale / closed** — past apply-by deadlines (Asia/Shanghai run day); HN “role is now closed” replies mapped to the hiring post
 - **Sync** — `Nh CET/EST overlap` floors (including `2h CET overlap`) that break UTC+8 PT/Async
 - **Founding funnel** — Founding Engineer + unpaid PR-as-application + sync/FT ownership traps
