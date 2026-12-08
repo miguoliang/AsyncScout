@@ -1,4 +1,2 @@
-# AsyncScout Phase 1 uses the Python standard library only.
-# Optional: install nothing. Python 3.10+ required.
-# If you prefer the official SDK later, uncomment:
-# openai>=1.40.0
+# AsyncScout Step 1 uses the Python standard library only (urllib, xml, json, re).
+# Python 3.10+ required. No pip install needed for the MVP.
