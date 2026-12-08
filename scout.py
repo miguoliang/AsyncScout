@@ -29,6 +29,21 @@ WWR_PROGRAMMING_RSS = "https://weworkremotely.com/categories/remote-programming-
 REMOTEOK_API = "https://remoteok.com/api"
 USER_AGENT = "AsyncScout/0.1 (+https://github.com/miguoliang/AsyncScout)"
 
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        os.environ.setdefault(key.strip(), val.strip().strip("'").strip('"'))
+
+
+# Env-backed defaults must follow load_dotenv so `.env` wins over empty process env.
+load_dotenv()
+
 DEFAULT_MODEL = os.environ.get("ASYNCSCOUT_MODEL", "gpt-4o-mini")
 DEFAULT_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 KEEP_SCORE = 7
@@ -592,17 +607,6 @@ def render_digest(
             "",
         ]
     return "\n".join(lines)
-
-
-def load_dotenv(path: Path = Path(".env")) -> None:
-    if not path.is_file():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        os.environ.setdefault(key.strip(), val.strip().strip("'").strip('"'))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
