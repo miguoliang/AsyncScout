@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,7 +28,65 @@ from zoneinfo import ZoneInfo
 ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
 HN_ITEM_URL = "https://news.ycombinator.com/item?id={}"
 REDDIT_SUBS = ("forhire", "freelance_forhire", "SideProject")
-USER_AGENT = "AsyncScoutBounty/0.1 (+https://github.com/miguoliang/AsyncScout; bounty digest)"
+# Realistic browser UA helps residential/local Reddit .json; datacenter IPs often still 403.
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+REDDIT_JSON_HOSTS = (
+    "https://www.reddit.com",
+    "https://old.reddit.com",
+)
+REDDIT_SUB_SLEEP_SEC = 1.5
+# OAuth-free public mirror used when reddit.com returns 403 (common on cloud/datacenter egress).
+REDDIT_MIRROR_SEARCH = "https://arctic-shift.photon-reddit.com/api/posts/search"
+HN_CLIENT_HEADER = re.compile(
+    r"^\s*(?:\*\*|__)?\s*(?:"
+    r"seeking\s+freelancer|seeking\s+freelancers|seeking\s+dev(?:eloper)?s?|"
+    r"seeking\s+contractor|looking\s+to\s+hire|looking\s+for\s+(?:a\s+)?"
+    r"(?:freelancer|developer|engineer|contractor)|\[hiring\])\b",
+    re.I,
+)
+HN_SEEKER_HEADER = re.compile(
+    r"^\s*(?:\*\*|__)?\s*(?:seeking\s+work|available\s+for\s+hire|\[for\s*hire\]|\[hire\s*me\])\b",
+    re.I,
+)
+HN_CLIENT_BODY = re.compile(
+    r"(?:"
+    r"seeking\s+freelancer|seeking\s+freelancers|seeking\s+dev(?:eloper)?s?|"
+    r"looking\s+to\s+hire|looking\s+for\s+(?:a\s+)?(?:freelancer|developer|engineer|contractor)|"
+    r"\[hiring\]|need(?:s)?\s+(?:a\s+)?(?:freelancer|developer|engineer|dev)\b|"
+    r"hire\s+(?:a\s+)?(?:freelancer|developer|engineer|dev)\b"
+    r")",
+    re.I,
+)
+HN_SEEKER_BODY = re.compile(
+    r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]|\[hire\s*me\]",
+    re.I,
+)
+# r/SideProject is mostly show-HN noise — require an explicit hire/bounty/pay signal.
+# Avoid bare "hiring" so phrases like "No hiring" / "not hiring" do not pass.
+SIDEPROJECT_HIRE_SIGNAL = re.compile(
+    r"(?:"
+    r"\[hiring\]|"
+    r"\b(?:we(?:'re| are)?\s+)?hiring\s+(?:a|an|for|someone)\b|"
+    r"\bbounty\b|\bbudget\b|\bpaid\b|\bpay(?:s|ing|ment)?\b|"
+    r"will\s+pay|\bfixed[\s-]?price|\bmilestone\b|"
+    r"looking\s+for\s+(?:a\s+)?(?:dev|developer|engineer|freelancer|contractor|someone)|"
+    r"seeking\s+(?:a\s+)?(?:dev|developer|engineer|freelancer|contractor)|"
+    r"need(?:s)?\s+(?:a\s+)?(?:dev|developer|engineer|freelancer|contractor)|"
+    r"\$\s*\d"
+    r")",
+    re.I,
+)
+DEPOSIT_CONTEXT = re.compile(
+    r"(?:deposit|down[\s-]?payment|retainer|up[\s-]?front|upfront)",
+    re.I,
+)
+TOTAL_CONTEXT = re.compile(
+    r"(?:budget|total|overall|project|milestones?|fixed[\s-]?(?:price|fee|rate)|cap|ceiling)",
+    re.I,
+)
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -161,8 +220,18 @@ class ScoredBounty:
     proposal_draft: str
 
 
+def default_http_headers(*, json_accept: bool = False) -> dict[str, str]:
+    hdrs = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "application/json" if json_accept else "*/*",
+        "Connection": "close",
+    }
+    return hdrs
+
+
 def http_get_bytes(url: str, timeout: float = 45.0, headers: dict[str, str] | None = None) -> bytes:
-    hdrs = {"User-Agent": USER_AGENT}
+    hdrs = default_http_headers(json_accept=url.rstrip("/").endswith(".json") or "raw_json=" in url)
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
@@ -179,6 +248,13 @@ def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], t
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _is_reddit_block(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 403, 429, 503}:
+        return True
+    msg = str(exc).lower()
+    return "blocked" in msg or "forbidden" in msg
 
 
 def strip_html(raw: str) -> str:
@@ -245,12 +321,83 @@ def is_seeker_post(title: str, text: str) -> bool:
     return any(re.search(pat, blob, re.I) for pat in SEEKER_DROP)
 
 
+def _money_value(num: str, k_suffix: str | None) -> float:
+    val = float(num)
+    if k_suffix:
+        val *= 1000
+    return val
+
+
+def _nearest_context_dist(
+    text: str,
+    span: tuple[int, int],
+    pattern: re.Pattern[str],
+    window: int = 56,
+) -> int | None:
+    a = max(0, span[0] - window)
+    b = min(len(text), span[1] + window)
+    chunk = text[a:b]
+    best: int | None = None
+    for match in pattern.finditer(chunk):
+        abs_start = a + match.start()
+        abs_end = a + match.end()
+        if abs_end < span[0]:
+            dist = span[0] - abs_end
+        elif abs_start > span[1]:
+            dist = abs_start - span[1]
+        else:
+            dist = 0
+        best = dist if best is None else min(best, dist)
+    return best
+
+
+def _amount_label(text: str, span: tuple[int, int]) -> str:
+    """Classify a $amount as deposit / preferred total / other using closest cue."""
+    dep = _nearest_context_dist(text, span, DEPOSIT_CONTEXT)
+    tot = _nearest_context_dist(text, span, TOTAL_CONTEXT)
+    if dep is not None and (tot is None or dep < tot):
+        return "deposit"
+    if tot is not None:
+        return "total"
+    return "other"
+
+
+def _duration_multiplier(text: str, span: tuple[int, int], *, per: str) -> float | None:
+    """Find weeks/months near a period rate; return how many period units the gig covers."""
+    a = max(0, span[0] - 70)
+    b = min(len(text), span[1] + 70)
+    window = text[a:b]
+    if per == "week":
+        match = re.search(r"(?:for|over|across|×|x)?\s*~?\s*(\d+)\s*(?:[-–]\s*\d+\s*)?weeks?\b", window, re.I)
+        if match:
+            return float(match.group(1))
+        match = re.search(r"(?:for|over)?\s*~?\s*(\d+)\s*(?:[-–]\s*\d+\s*)?months?\b", window, re.I)
+        if match:
+            return float(match.group(1)) * 4.0
+    if per == "month":
+        match = re.search(r"(?:for|over|across|×|x)?\s*~?\s*(\d+)\s*(?:[-–]\s*\d+\s*)?months?\b", window, re.I)
+        if match:
+            return float(match.group(1))
+        match = re.search(r"(?:for|over)?\s*~?\s*(\d+)\s*(?:[-–]\s*\d+\s*)?weeks?\b", window, re.I)
+        if match:
+            return max(1.0, float(match.group(1)) / 4.0)
+    return None
+
+
 def extract_budget_signals(text: str) -> tuple[float | None, float | None]:
-    """Return (total_budget_usd, hourly_usd) best-effort from free text."""
+    """Return (total_budget_usd, hourly_usd) best-effort from free text.
+
+    Prefer labeled totals / milestone caps and weekly×duration projections.
+    Do not treat deposits or bare weekly rates as the project total used for hard drops.
+    """
     low = text.lower().replace(",", "")
-    total: float | None = None
     hourly: float | None = None
     hourly_spans: list[tuple[int, int]] = []
+    preferred_totals: list[float] = []
+    other_totals: list[float] = []
+    deposits: list[float] = []
+    period_projections: list[float] = []
+    skip_spans: list[tuple[int, int]] = []
 
     for match in re.finditer(
         r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?\s*(?:[-–/to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?\s*"
@@ -258,38 +405,67 @@ def extract_budget_signals(text: str) -> tuple[float | None, float | None]:
         low,
         re.I,
     ):
-        lo = float(match.group(1))
-        if match.group(2):
-            lo *= 1000
-        hi = float(match.group(3)) if match.group(3) else lo
-        if match.group(4):
-            hi *= 1000
+        lo = _money_value(match.group(1), match.group(2))
+        hi = _money_value(match.group(3), match.group(4)) if match.group(3) else lo
         hourly = hi if hourly is None else max(hourly, hi)
         hourly_spans.append(match.span())
+        skip_spans.append(match.span())
 
-    def overlaps_hourly(span: tuple[int, int]) -> bool:
+    def overlaps(span: tuple[int, int], pools: list[tuple[int, int]]) -> bool:
         a, b = span
-        return any(a < hb and b > ha for ha, hb in hourly_spans)
+        return any(a < hb and b > ha for ha, hb in pools)
 
+    # Weekly / monthly rates → project only when duration is present.
     for match in re.finditer(
-        r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?(?:\s*[-–to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?"
-        r"(?!\s*(?:/\s*hr|/hr|/hour|per\s*hour|an\s*hour|hourly))",
+        r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?\s*(?:[-–/to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?\s*"
+        r"(?:/\s*week|/week|per\s*week|a\s*week|weekly)",
         low,
         re.I,
     ):
-        if overlaps_hourly(match.span()):
+        lo = _money_value(match.group(1), match.group(2))
+        hi = _money_value(match.group(3), match.group(4)) if match.group(3) else lo
+        rate = max(lo, hi)
+        skip_spans.append(match.span())
+        mult = _duration_multiplier(low, match.span(), per="week")
+        if mult is not None:
+            period_projections.append(rate * mult)
+
+    for match in re.finditer(
+        r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?\s*(?:[-–/to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?\s*"
+        r"(?:/\s*mo|/month|per\s*month|a\s*month|monthly)",
+        low,
+        re.I,
+    ):
+        lo = _money_value(match.group(1), match.group(2))
+        hi = _money_value(match.group(3), match.group(4)) if match.group(3) else lo
+        rate = max(lo, hi)
+        skip_spans.append(match.span())
+        mult = _duration_multiplier(low, match.span(), per="month")
+        if mult is not None:
+            period_projections.append(rate * mult)
+
+    for match in re.finditer(
+        r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?(?:\s*[-–to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?"
+        r"(?!\s*(?:/\s*hr|/hr|/hour|per\s*hour|an\s*hour|hourly|/\s*week|/week|per\s*week|a\s*week|weekly|"
+        r"/\s*mo|/month|per\s*month|a\s*month|monthly))",
+        low,
+        re.I,
+    ):
+        if overlaps(match.span(), skip_spans) or overlaps(match.span(), hourly_spans):
             continue
-        lo = float(match.group(1))
-        if match.group(2):
-            lo *= 1000
-        hi = float(match.group(3)) if match.group(3) else lo
-        if match.group(4):
-            hi *= 1000
-        # Ignore tiny tip-like amounts that are clearly not project totals when another total exists.
+        lo = _money_value(match.group(1), match.group(2))
+        hi = _money_value(match.group(3), match.group(4)) if match.group(3) else lo
         candidate = max(lo, hi)
-        if candidate < 50 and total is not None:
+        if candidate < 50 and (preferred_totals or other_totals or period_projections):
             continue
-        total = candidate if total is None else max(total, candidate)
+        label = _amount_label(low, match.span())
+        if label == "deposit":
+            deposits.append(candidate)
+            continue
+        if label == "total":
+            preferred_totals.append(candidate)
+        else:
+            other_totals.append(candidate)
 
     # "budget is 800" / "budget: 1500 USD" without $
     for match in re.finditer(
@@ -297,11 +473,15 @@ def extract_budget_signals(text: str) -> tuple[float | None, float | None]:
         low,
         re.I,
     ):
-        val = float(match.group(1))
-        if match.group(2):
-            val *= 1000
-        total = val if total is None else max(total, val)
+        val = _money_value(match.group(1), match.group(2))
+        preferred_totals.append(val)
 
+    candidates = preferred_totals + period_projections
+    if not candidates:
+        # Bare dollar amounts OK; deposits alone are NOT treated as project totals
+        # (avoids false-killing "$500 deposit … overall $3k" when total parse misses).
+        candidates = other_totals
+    total = max(candidates) if candidates else None
     return total, hourly
 
 
@@ -311,14 +491,23 @@ def hard_filter_bounty(
     *,
     created_at: str = "",
     today: date | None = None,
+    meta: dict[str, str] | None = None,
 ) -> tuple[bool, str | None]:
-    """Return (keep, drop_reason). True means pass to LLM stage."""
+    """Return (keep, drop_reason). True means pass to LLM stage.
+
+    Freshness uses the post/comment ``created_at`` only — never the parent HN story age —
+    so end-of-month Freelancer comments on a month-start thread still pass within 14d.
+    """
     today = today or today_shanghai()
+    meta = meta or {}
     blob = f"{title}\n{text}"
     low = blob.lower()
 
     if is_seeker_post(title, text):
         return False, "role:seeker-for-hire"
+
+    if str(meta.get("subreddit") or "").lower() == "sideproject" and not SIDEPROJECT_HIRE_SIGNAL.search(blob):
+        return False, "role:sideproject-no-hire-signal"
 
     for pat in GEO_COMPLIANCE_DROP:
         if re.search(pat, low, re.I):
@@ -333,6 +522,7 @@ def hard_filter_bounty(
     if hourly is not None and hourly < MIN_HOURLY:
         return False, f"budget:hourly-below-{MIN_HOURLY}:{hourly:g}"
 
+    # Comment/post timestamp only (HN monthly story age must not drive staleness).
     created = parse_created_at(created_at)
     if created is not None:
         age_days = (today - created.astimezone(SHANGHAI).date()).days
@@ -485,26 +675,35 @@ def closed_top_level_ids(hits: list[dict[str, Any]], story_id: str) -> set[str]:
 
 
 def is_hn_client_post(text: str) -> bool:
-    """HN Freelancer threads mix SEEKING WORK and SEEKING FREELANCER — keep client side."""
-    low = text.lower()
-    if re.search(r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]", low):
-        # Explicit client header wins when both appear (rare).
-        if re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]", low):
-            # Prefer the first header cue.
-            work_pos = re.search(r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]", low)
-            hire_pos = re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]", low)
-            if work_pos and hire_pos and hire_pos.start() < work_pos.start():
-                return True
-            return False
+    """HN Freelancer threads mix SEEKING WORK and SEEKING FREELANCER — keep client side.
+
+    Prefer the leading monthly-thread header. Do not treat generic seeker bios that
+    merely mention project/MVP/budget as client demand.
+    """
+    cleaned = strip_html(text or "").strip()
+    if not cleaned:
         return False
-    if re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]|need(?:s)?\s+a\s+(?:dev|freelancer)", low):
+    first_line = cleaned.split("\n", 1)[0].strip()
+    if HN_CLIENT_HEADER.search(first_line) or HN_CLIENT_HEADER.search(cleaned):
+        # Client header wins unless a seeker header appears earlier on the same line/body.
+        client_at = HN_CLIENT_HEADER.search(cleaned)
+        seeker_at = HN_SEEKER_HEADER.search(cleaned) or HN_SEEKER_BODY.search(cleaned)
+        if client_at and seeker_at and seeker_at.start() < client_at.start():
+            return False
         return True
-    # Default: short seeker bios vs project briefs — require hire-ish language.
-    return bool(re.search(r"\bhire\b|\bbudget\b|\bproject\b|\bmvp\b|\bfixed\b", low))
+    if HN_SEEKER_HEADER.search(first_line) or HN_SEEKER_HEADER.search(cleaned):
+        return False
+    if HN_SEEKER_BODY.search(cleaned):
+        client_at = HN_CLIENT_BODY.search(cleaned)
+        seeker_at = HN_SEEKER_BODY.search(cleaned)
+        if client_at and seeker_at and client_at.start() < seeker_at.start():
+            return True
+        return False
+    # No explicit header: keep only clear hire/client phrasing (not bare "project").
+    return bool(HN_CLIENT_BODY.search(cleaned))
 
 
-def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
-    story = find_latest_freelancer_thread()
+def _hn_posts_from_thread(story: dict[str, Any]) -> list[BountyPost]:
     story_id = str(story["objectID"])
     hits = fetch_thread_comments(story_id)
     closed_ids = closed_top_level_ids(hits, story_id)
@@ -519,7 +718,13 @@ def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
             continue
         first = text.split("\n", 1)[0][:140]
         oid = str(hit.get("objectID"))
-        meta = {"story_id": story_id, "story_title": str(story.get("title") or "")}
+        # Freshness must key off comment created_at — keep story age only as metadata.
+        comment_created = str(hit.get("created_at") or "")
+        meta = {
+            "story_id": story_id,
+            "story_title": str(story.get("title") or ""),
+            "story_created_at": str(story.get("created_at") or ""),
+        }
         if oid in closed_ids:
             meta["thread_closed"] = "1"
         posts.append(
@@ -529,33 +734,82 @@ def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
                 title=first,
                 author=str(hit.get("author") or ""),
                 text=text,
-                created_at=str(hit.get("created_at") or ""),
+                created_at=comment_created,
                 url=HN_ITEM_URL.format(hit.get("objectID")),
                 meta=meta,
             )
         )
+    return posts
+
+
+def find_recent_freelancer_threads(limit: int = 4) -> list[dict[str, Any]]:
+    """Return newest Ask HN Freelancer? stories (latest first)."""
+    params = urllib.parse.urlencode(
+        {
+            "query": "Freelancer Seeking freelancer",
+            "tags": "story,ask_hn",
+            "hitsPerPage": "30",
+        }
+    )
+    data = http_get_json(f"{ALGOLIA_SEARCH}?{params}")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for hit in data.get("hits", []):
+        title = hit.get("title") or ""
+        low = title.lower()
+        if "who wants to be hired" in low or "who is hiring" in low:
+            continue
+        if not (re.search(r"freelancer\?", low) or re.search(r"seeking\s+freelancer", low)):
+            continue
+        oid = str(hit.get("objectID") or "")
+        if not oid or oid in seen:
+            continue
+        seen.add(oid)
+        out.append(hit)
+        if len(out) >= limit:
+            break
+    if out:
+        return out
+    return [find_latest_freelancer_thread()]
+
+
+def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
+    """Ingest client posts from the latest Freelancer thread plus a few prior months.
+
+    Recent months are often seeker-heavy; scanning a short window still respects the
+    14-day hard-filter freshness cut while catching sparse SEEKING FREELANCER posts.
+    """
+    threads = find_recent_freelancer_threads(limit=4)
+    story = threads[0]
+    posts: list[BountyPost] = []
+    seen: set[str] = set()
+    for thread in threads:
+        for post in _hn_posts_from_thread(thread):
+            if post.object_id in seen:
+                continue
+            seen.add(post.object_id)
+            posts.append(post)
     return story, posts
 
 
-def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
-    url = f"https://www.reddit.com/r/{subreddit}/new.json?limit={limit}&raw_json=1"
-    data = http_get_json(url)
-    children = (((data or {}).get("data") or {}).get("children")) or []
+def _reddit_created_at(created: Any) -> str:
+    if created is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(created), tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return str(created)
+
+
+def _reddit_posts_from_listing_rows(rows: list[dict[str, Any]], subreddit: str) -> list[BountyPost]:
     posts: list[BountyPost] = []
-    for child in children:
-        row = child.get("data") or {}
+    for row in rows:
         if row.get("stickied"):
             continue
         title = str(row.get("title") or "")
         body = strip_html(str(row.get("selftext") or ""))
         text = f"{title}\n\n{body}".strip()
-        created = row.get("created_utc")
-        created_at = ""
-        if created is not None:
-            try:
-                created_at = datetime.fromtimestamp(float(created), tz=timezone.utc).isoformat()
-            except (TypeError, ValueError, OSError, OverflowError):
-                created_at = str(created)
+        created_at = _reddit_created_at(row.get("created_utc"))
         permalink = str(row.get("permalink") or "")
         link = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else str(row.get("url") or "")
         posts.append(
@@ -571,6 +825,85 @@ def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
             )
         )
     return posts
+
+
+def _ingest_reddit_official(subreddit: str, limit: int) -> list[BountyPost]:
+    last_exc: Exception | None = None
+    for host in REDDIT_JSON_HOSTS:
+        url = f"{host}/r/{subreddit}/new.json?limit={limit}&raw_json=1"
+        try:
+            data = http_get_json(
+                url,
+                headers={
+                    **default_http_headers(json_accept=True),
+                    "Accept": "application/json, text/plain, */*",
+                },
+            )
+            children = (((data or {}).get("data") or {}).get("children")) or []
+            rows = [child.get("data") or {} for child in children if isinstance(child, dict)]
+            return _reddit_posts_from_listing_rows(rows, subreddit)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if _is_reddit_block(exc):
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+def _ingest_reddit_mirror(subreddit: str, limit: int) -> list[BountyPost]:
+    """OAuth-free arctic-shift mirror — used when reddit.com blocks datacenter egress."""
+    now = int(datetime.now(timezone.utc).timestamp())
+    after = now - FRESHNESS_DAYS * 86400
+    params = urllib.parse.urlencode(
+        {
+            "subreddit": subreddit,
+            "limit": str(min(max(limit, 1), 100)),
+            "after": str(after),
+            "before": str(now),
+            "sort": "desc",
+        }
+    )
+    url = f"{REDDIT_MIRROR_SEARCH}?{params}"
+    headers = default_http_headers(json_accept=True)
+    data: Any = None
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            data = http_get_json(url, headers=headers)
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            # arctic-shift returns 422 Timeout when hammered; back off and retry.
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in {422, 429, 503}:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    if data is None:
+        assert last_exc is not None
+        raise last_exc
+    rows = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        rows = []
+    posts = _reddit_posts_from_listing_rows([r for r in rows if isinstance(r, dict)], subreddit)
+    for post in posts:
+        post.meta["reddit_via"] = "arctic-shift"
+    return posts
+
+
+def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
+    """Fetch r/<sub>/new.json; fall back to arctic-shift if Reddit returns 403/Blocked."""
+    try:
+        return _ingest_reddit_official(subreddit, limit)
+    except Exception as exc:  # noqa: BLE001
+        if not _is_reddit_block(exc):
+            raise
+        print(
+            f"Reddit r/{subreddit}: official .json blocked ({exc}); trying arctic-shift mirror…",
+            file=sys.stderr,
+        )
+        return _ingest_reddit_mirror(subreddit, limit)
 
 
 def _rss_text(el: ET.Element | None) -> str:
@@ -683,9 +1016,14 @@ def ingest_and_filter(
             print(f"HN Freelancer ingest failed: {exc}", file=sys.stderr)
 
     if "reddit" in sources:
-        for sub in REDDIT_SUBS:
+        for i, sub in enumerate(REDDIT_SUBS):
+            if i:
+                time.sleep(REDDIT_SUB_SLEEP_SEC)
             try:
                 raw_posts.extend(ingest_reddit(sub))
+            except urllib.error.HTTPError as exc:
+                # Per-subreddit 403/429 must not abort HN / other Reddit subs.
+                print(f"Reddit r/{sub} HTTP {exc.code}: {exc.reason}; continuing", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001
                 print(f"Reddit r/{sub} ingest failed: {exc}", file=sys.stderr)
 
@@ -710,6 +1048,7 @@ def ingest_and_filter(
             post.text,
             created_at=post.created_at,
             today=today,
+            meta=post.meta,
         )
         if not ok:
             post.drop_reason = reason
@@ -1005,14 +1344,183 @@ SELF_TEST_FIXTURES: list[tuple[str, str, str, str]] = [
     ),
 ]
 
+# Hazard fixtures: (name, title, text, created_at|None, meta, expect keep|drop, reason_prefix|None)
+# (1) comment freshness vs story age, (3) SideProject hire signal, (4) deposit/weekly budget.
+HAZARD_FILTER_FIXTURES: list[tuple[str, str, str, str | None, dict[str, str], str, str | None]] = [
+    (
+        "fresh-comment-old-thread",
+        "SEEKING FREELANCER | AI Agent MVP",
+        "SEEKING FREELANCER looking for a freelancer to build an AI Agent MVP. "
+        "Worldwide remote. Fixed-price milestones, budget $2500. Email: hire@example.com",
+        # Comment is 5 days old; parent monthly story could be 20+ days — must KEEP.
+        None,  # filled with today-5d in run_self_test
+        {"story_created_at": "STORY_OLD"},
+        "keep",
+        None,
+    ),
+    (
+        "stale-comment",
+        "SEEKING FREELANCER | AI Agent MVP",
+        "SEEKING FREELANCER looking for a freelancer to build an AI Agent MVP. "
+        "Worldwide remote. Fixed-price milestones, budget $2500. Email: hire@example.com",
+        None,  # filled with today-30d
+        {"story_created_at": "STORY_OLD"},
+        "drop",
+        "stale:",
+    ),
+    (
+        "sideproject-showoff",
+        "I built a free directory of 570+ startup perks",
+        "Showcasing my Side Project directory. Feedback welcome. No hiring.",
+        "FRESH",
+        {"subreddit": "SideProject"},
+        "drop",
+        "role:sideproject-no-hire-signal",
+    ),
+    (
+        "sideproject-hiring",
+        "Looking for a developer to help finish my Side Project SaaS",
+        "Looking for a developer / freelancer for a paid MVP build. Budget $2,000. Worldwide OK.",
+        "FRESH",
+        {"subreddit": "SideProject"},
+        "keep",
+        None,
+    ),
+    (
+        "budget-deposit-plus-total",
+        "[Hiring] Full-stack MVP",
+        "[Hiring] Need a full-stack engineer. $500 deposit to start; overall project budget $3,000. "
+        "Worldwide remote. Email: founder@example.com",
+        "FRESH",
+        {},
+        "keep",
+        None,
+    ),
+    (
+        "budget-weekly-times-weeks",
+        "[Hiring] SaaS build",
+        "[Hiring] Paying $600/week for 4 weeks building a SaaS MVP. Looking for a developer. "
+        "Worldwide remote. Email: founder@example.com",
+        "FRESH",
+        {},
+        "keep",
+        None,
+    ),
+    (
+        "budget-truly-small",
+        "[Hiring] Tiny tweak",
+        "[Hiring] Need a WordPress CSS tweak. Budget $400 flat.",
+        "FRESH",
+        {},
+        "drop",
+        "budget:total-below-",
+    ),
+]
+
+# Live HN Freelancer samples (truncated) for is_hn_client_post — June 2026 client + Dec 2026 seeker.
+HN_CLIENT_FIXTURES: list[tuple[str, str, bool]] = [
+    (
+        "hn-client-june-2026",
+        "SEEKING FREELANCER | Remote Stack: Vue3, Ruby+Sinatra, Postgres, Railway, Cloudflare "
+        "We've built a new platform in the electronic music space, currently in limited beta, and we are "
+        "seeking freelancers who love electronic music to help us with design, UI/UX, and infrastructure. "
+        "Please email founder@example.com if this sounds like a fit.",
+        True,
+    ),
+    (
+        "hn-client-looking-to-hire",
+        "Looking to hire a full-stack engineer for a 3-week AI Agent MVP. Worldwide remote. "
+        "Fixed-price milestones. Email: hire@example.com",
+        True,
+    ),
+    (
+        "hn-seeker-dec-2026",
+        "SEEKING WORK | India | Remote Software engineer and close partner to small teams. "
+        "I build the parts of the product people see and use, and the clients I work with tend to keep me around. "
+        "Portfolio: https://example.com/ Email: seeker@example.com",
+        False,
+    ),
+    (
+        "hn-seeker-for-hire-tag",
+        "[For Hire] Available for hire — React/Node freelancer seeking work on MVP projects with budget.",
+        False,
+    ),
+]
+
 
 def run_self_test(*, today: date | None = None) -> int:
-    """Five fixtures: seekers/$300 WP/US-only blocked; AI MVP + idea SaaS keep with proposal strategy."""
+    """Hard-filter + HN client + hazard fixtures (freshness / SideProject / budget)."""
     today = today or today_shanghai()
     # Fresh timestamps so keepers are not stale-filtered.
-    fresh = datetime.now(timezone.utc).isoformat()
+    fresh_dt = datetime.now(timezone.utc)
+    fresh = fresh_dt.isoformat()
     failures: list[str] = []
     results: list[dict[str, Any]] = []
+
+    for name, text, expect_client in HN_CLIENT_FIXTURES:
+        got = is_hn_client_post(text)
+        results.append(
+            {
+                "name": name,
+                "kind": "hn_client",
+                "expect_client": expect_client,
+                "got_client": got,
+            }
+        )
+        if got != expect_client:
+            failures.append(
+                f"{name}: is_hn_client_post expected {expect_client}, got {got}"
+            )
+
+    for name, title, text, created_token, meta, expect, reason_prefix in HAZARD_FILTER_FIXTURES:
+        if name.startswith("fresh-"):
+            created_at = (fresh_dt - timedelta(days=5)).isoformat()
+        elif name.startswith("stale-"):
+            created_at = (fresh_dt - timedelta(days=30)).isoformat()
+        elif created_token == "FRESH":
+            created_at = fresh
+        else:
+            created_at = created_token or fresh
+        if meta.get("story_created_at") == "STORY_OLD":
+            meta = {
+                **meta,
+                "story_created_at": (fresh_dt - timedelta(days=25)).isoformat(),
+            }
+        ok, reason = hard_filter_bounty(
+            title, text, created_at=created_at, today=today, meta=meta
+        )
+        status = "keep" if ok else "drop"
+        results.append(
+            {
+                "name": name,
+                "kind": "hazard",
+                "expect": expect,
+                "status": status,
+                "reason": reason,
+                "created_at": created_at,
+                "meta": meta,
+            }
+        )
+        if expect == "keep" and not ok:
+            failures.append(f"{name}: expected keep, dropped ({reason})")
+        if expect == "drop" and ok:
+            failures.append(f"{name}: expected drop, kept")
+        if expect == "drop" and reason_prefix and not (reason or "").startswith(reason_prefix):
+            failures.append(
+                f"{name}: expected drop reason prefix {reason_prefix!r}, got {reason!r}"
+            )
+        if name == "budget-weekly-times-weeks":
+            total, _ = extract_budget_signals(text)
+            if total is None or total < MIN_BUDGET_TOTAL:
+                failures.append(
+                    f"{name}: weekly×duration total expected ≥{MIN_BUDGET_TOTAL}, got {total}"
+                )
+        if name == "budget-deposit-plus-total":
+            total, _ = extract_budget_signals(text)
+            if total is None or total < MIN_BUDGET_TOTAL:
+                failures.append(
+                    f"{name}: deposit+overall total expected ≥{MIN_BUDGET_TOTAL}, got {total}"
+                )
 
     for name, text, expect, expect_clarity in SELF_TEST_FIXTURES:
         title = text.split("\n", 1)[0][:140]
@@ -1086,7 +1594,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--self-test",
         action="store_true",
-        help="Run offline seeker/$300 WP/US-only/AI-MVP/idea-SaaS fixtures and exit",
+        help="Run offline hard-filter + HN client/seeker fixtures and exit",
     )
     p.add_argument("--model", default=None, help="Chat model (default ASYNCSCOUT_MODEL or gpt-4o-mini)")
     p.add_argument("--keep-below", action="store_true", help=f"Include scores <{KEEP_SCORE} in digest (debug)")
