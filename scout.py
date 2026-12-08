@@ -18,10 +18,11 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
 HN_ITEM_URL = "https://news.ycombinator.com/item?id={}"
@@ -47,7 +48,9 @@ load_dotenv()
 DEFAULT_MODEL = os.environ.get("ASYNCSCOUT_MODEL", "gpt-4o-mini")
 DEFAULT_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 KEEP_SCORE = 7
+SOFT_SCORE_CAP = 6  # demotions must not reach morning-send threshold
 GITHUB_CTA = os.environ.get("ASYNCSCOUT_GITHUB", "https://github.com/miguoliang")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 CANDIDATE_PROFILE = (
     "China-based (UTC+8) senior engineer optimizing for lowest-friction overseas "
@@ -64,7 +67,7 @@ GEO_DROP = [
     r"\bunited states only\b",
     r"\bcanada[\s-]?only\b",
     r"\bus\/canada only\b",
-    r"\bmust be (?:located|based|living) in (?:the )?(?:us|u\.s\.|united states|usa|canada|uk|eu|europe)\b",
+    r"\bmust be (?:located|based|living) in (?:the )?(?:us|u\.s\.|united states|usa|canada|uk|eu|europe|americas?)\b",
     r"\bus work authorization required\b",
     r"\bmust have (?:us|u\.s\.) work authorization\b",
     r"\beu[\s-]?only\b",
@@ -73,6 +76,9 @@ GEO_DROP = [
     r"\buk\/eu only\b",
     r"\beea only\b",
     r"\bnorth america only\b",
+    r"\bamericas?\s+or\s+europe\b",
+    r"\beurope\s+or\s+(?:the\s+)?americas?\b",
+    r"\b(?:us|u\.s\.|usa|uk|eu|europe|canada|au|australia)(?:\s*/\s*(?:us|u\.s\.|usa|uk|eu|europe|canada|au|australia)){1,4}\s+only\b",
     r"\bmust be (?:an? )?(?:us|u\.s\.|uk|eu|canadian) citizen\b",
     r"\bcitizenship required\b",
     r"\bsecurity clearance\b",
@@ -84,19 +90,77 @@ GEO_DROP = [
     r"\bnot remote\b",
 ]
 
+# Country allowlist / apply-form geo gates that exclude China unless Worldwide/CN/Asia said.
+GEO_ALLOWLIST_CUES = [
+    r"\b\d{1,2}\s+eligible countries\b",
+    r"\beligible countries\b",
+    r"\bmust be (?:based|located|living) in one of\b",
+    r"\bcountry (?:allowlist|whitelist|list)\b",
+    r"\bwhere (?:do )?you (?:currently )?live\b",
+    r"\bsomewhere else\b",
+]
+
+CN_GEO_OK = re.compile(
+    r"\b(?:china|\bcn\b|worldwide|anywhere in the world|global(?:ly)?|"
+    r"asia(?:[-\s]?pacific)?|apac|hong kong|singapore|taiwan)\b",
+    re.I,
+)
+
 SYNC_DROP = [
     r"\bmust overlap .{0,60}\b(?:est|edt|et|pst|pdt|pt|cet|cest)\b",
     r"\b(?:required|must|need(?:s)? to)\s+(?:have\s+)?(?:at least\s+)?(?:\d+\+?\s*)?(?:[-–]?\s*\d+\s*)?(?:hours?\s+)?overlap\b",
     r"\b(?:\d+\+?\s*)hours?\s+overlap\b.{0,40}\b(?:est|edt|et|pst|pdt|pt|cet|cest)\b",
     r"\boverlap with (?:at least\s+)?(?:est|edt|et|pst|pdt|pt|cet|cest)\b",
+    # "REMOTE (2h CET overlap)" / "2 hours EST overlap" / daily ≥2h floors that break UTC+8
+    r"\b\d+\s*h(?:ours?)?\s+(?:daily\s+)?(?:cet|cest|est|edt|et|pst|pdt|pt)\s+overlap\b",
+    r"\b(?:cet|cest|est|edt|et|pst|pdt|pt)\s+overlap\b",
+    r"\b(?:daily|required)\s+\d+\+?\s*h(?:ours?)?\s+overlap\b",
+    r"\b(?:at least\s+)?\d+\+?\s*h(?:ours?)?\s+(?:daily\s+)?overlap\b.{0,40}\b(?:cet|cest|est|edt|et)\b",
     r"\b(?:all[\s-]?day|full[\s-]?day|business[\s-]?hours?).{0,20}\b(?:est|edt|et)\b",
     r"\b(?:est|edt|et)\b.{0,30}\b(?:all[\s-]?day|full[\s-]?day|business hours)\b",
-    r"\bcore hours?.{0,40}\b(?:est|edt|et|pst|pdt|pt)\b",
-    r"\bworking hours?.{0,40}\b(?:est|edt|et|pst|pdt|pt)\b",
-    r"\bmust work .{0,30}\b(?:est|edt|et|pst|pdt|pt)\b",
+    r"\bcore hours?.{0,40}\b(?:est|edt|et|pst|pdt|pt|cet|cest)\b",
+    r"\bworking hours?.{0,40}\b(?:est|edt|et|pst|pdt|pt|cet|cest)\b",
+    r"\bmust work .{0,30}\b(?:est|edt|et|pst|pdt|pt|cet|cest)\b",
     r"\bsync(?:hronous)?[\s-]first\b",
     r"\bdaily standup(?:s)? (?:required|mandatory)\b",
 ]
+
+CLOSED_DROP = [
+    r"\b(?:the |this )?(?:qa |engineering |engineer )?(?:role|position|job|hiring) is now closed\b",
+    r"\b(?:role|position|job) (?:is |has been )?(?:now )?closed\b",
+    r"\bno longer accepting (?:applications|applicants)\b",
+    r"\b(?:we've|we have) (?:filled|closed) (?:this |the )?(?:role|position)\b",
+    r"\bapplications? (?:are |have been )?closed\b",
+    r"\bhiring (?:for this role )?is closed\b",
+    r"\bthis role has been filled\b",
+]
+
+MONTH_MAP = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
 
 BOOST_PATTERNS = [
     (r"\basync(?:hronous)?[\s-](?:first|friendly|ok|okay|fine)\b", 3, "async"),
@@ -112,7 +176,8 @@ BOOST_PATTERNS = [
     (r"\bremote[\s-]first\b", 1, "remote-first"),
     (r"\b0[\s-]?to[\s-]?1\b|\bzero[\s-]to[\s-]one\b|\bgreen[\s-]?field\b|\bfrom scratch\b", 2, "0-to-1"),
     (r"\b(?:ai|llm|agent|agentic|langchain|rag)\b", 2, "ai-llm"),
-    (r"\bcto\b|\bfounding engineer\b|\bstaff engineer\b|\bprincipal\b", 1, "senior-signal"),
+    # Founding Engineer is often a sync/equity trap for PT cashflow — not a boost.
+    (r"\bcto\b|\bstaff engineer\b|\bprincipal\b", 1, "senior-signal"),
 ]
 
 ENGAGEMENT_MODES = ("Contract", "Part-time", "Full-time", "Async")
@@ -129,6 +194,8 @@ class JobPost:
     url: str
     boost_score: int = 0
     boost_tags: list[str] = field(default_factory=list)
+    demote_tags: list[str] = field(default_factory=list)
+    score_cap: int | None = None
     drop_reason: str | None = None
     meta: dict[str, str] = field(default_factory=dict)
 
@@ -178,24 +245,198 @@ def has_remote_signal(text: str) -> bool:
     )
 
 
-def hard_filter(text: str, *, region_hint: str = "") -> tuple[bool, str | None]:
+def today_shanghai(now: datetime | None = None) -> date:
+    when = now or datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(SHANGHAI).date()
+
+
+def has_closed_signal(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(pat, low, re.I) for pat in CLOSED_DROP)
+
+
+def geo_allowlist_excludes_cn(blob: str) -> bool:
+    """True when post implies a country allowlist and never opens CN/Worldwide/Asia."""
+    if CN_GEO_OK.search(blob):
+        return False
+    return any(re.search(pat, blob, re.I) for pat in GEO_ALLOWLIST_CUES)
+
+
+def is_founding_funnel_trap(blob: str) -> bool:
+    """Founding Engineer + unpaid PR-as-application and/or hard sync overlap."""
+    if not re.search(r"\bfounding (?:engineer|eng)\b", blob, re.I):
+        return False
+    unpaid_pr = bool(
+        re.search(
+            r"\b(?:a )?pull request counts\b|\bpr (?:as|counts as) (?:an? )?(?:application|apply)\b|"
+            r"\bwe don'?t read resumes\b|\bdon'?t read resumes\b|\bno resumes\b|"
+            r"\bno public work\?\s*a pull request\b",
+            blob,
+            re.I,
+        )
+    )
+    syncish = bool(
+        re.search(
+            r"\b\d+\s*h(?:ours?)?\s+(?:cet|cest|est|edt|et)\b|"
+            r"\b(?:cet|cest|est|edt|et)\s+overlap\b|"
+            r"\bacross the whole product\b|\bwork across the whole product\b",
+            blob,
+            re.I,
+        )
+    )
+    # Engagement conflicts with PT/Contract/Async cashflow goal when FT founding + PR funnel.
+    ft_founding = bool(re.search(r"\bfull[\s-]time\b", blob, re.I))
+    return unpaid_pr and (syncish or ft_founding)
+
+
+def _parse_month_day_year(month: str, day: str, year: str | None, today: date) -> date | None:
+    m = MONTH_MAP.get(month.lower())
+    if not m:
+        return None
+    try:
+        d = int(day)
+        y = int(year) if year else today.year
+        parsed = date(y, m, d)
+    except ValueError:
+        return None
+    # If year omitted and date is >150d behind, assume next year was meant only when far ahead;
+    # for deadlines, a bare "Dec 6" behind today means past (same year).
+    if year is None and parsed > today + timedelta(days=300):
+        try:
+            parsed = date(today.year - 1, m, d)
+        except ValueError:
+            return None
+    return parsed
+
+
+def extract_apply_deadlines(text: str, today: date | None = None) -> list[date]:
+    """Best-effort apply-by / deadline dates from free text."""
+    today = today or today_shanghai()
+    low = text.lower()
+    found: list[date] = []
+    patterns = [
+        r"(?:apply by|application(?:s)?(?: deadline)?|deadline|applications? close(?:s|d)?(?: on)?)\s*"
+        r":?\s*(\d{1,2})(?:st|nd|rd|th)?\s+"
+        r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"(?:\s*,?\s*(\d{4}))?",
+        r"(?:apply by|application(?:s)?(?: deadline)?|deadline|applications? close(?:s|d)?(?: on)?)\s*"
+        r":?\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+"
+        r"(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?",
+    ]
+    for pat in patterns:
+        for match in re.finditer(pat, low, re.I):
+            g = match.groups()
+            if g[0].isdigit():
+                parsed = _parse_month_day_year(g[1], g[0], g[2] if len(g) > 2 else None, today)
+            else:
+                parsed = _parse_month_day_year(g[0], g[1], g[2] if len(g) > 2 else None, today)
+            if parsed:
+                found.append(parsed)
+    return found
+
+
+def extract_start_dates(text: str, today: date | None = None) -> list[date]:
+    """Parse 'Starts January 2027' style delayed-start cues."""
+    today = today or today_shanghai()
+    low = text.lower()
+    found: list[date] = []
+    pat = (
+        r"\bstarts?\s+"
+        r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"(?:\s+(\d{1,2})(?:st|nd|rd|th)?)?\s*,?\s*(\d{4})\b"
+    )
+    for match in re.finditer(pat, low, re.I):
+        month, day, year = match.group(1), match.group(2) or "1", match.group(3)
+        parsed = _parse_month_day_year(month, day, year, today)
+        if parsed:
+            found.append(parsed)
+    return found
+
+
+def hard_filter(text: str, *, region_hint: str = "", today: date | None = None) -> tuple[bool, str | None]:
     """Return (keep, drop_reason). True means pass to LLM stage."""
+    today = today or today_shanghai()
     blob = f"{region_hint}\n{text}".lower()
     for pat in GEO_DROP:
         if re.search(pat, blob, re.I):
             return False, f"geo:{pat}"
+    if geo_allowlist_excludes_cn(blob):
+        return False, "geo:country-allowlist-excludes-cn"
     for pat in SYNC_DROP:
         if re.search(pat, blob, re.I):
             return False, f"sync:{pat}"
+    if has_closed_signal(blob):
+        return False, "closed:role-closed-signal"
+    for deadline in extract_apply_deadlines(text, today=today):
+        if deadline < today:
+            return False, f"stale:deadline-passed:{deadline.isoformat()}"
+    if is_founding_funnel_trap(blob):
+        return False, "founding:unpaid-pr-or-sync-trap"
+    # Remote (Americas or Europe) / Remote (US/UK) region locks without Worldwide/CN/Asia.
     if re.search(r"\bremote\b", blob) and re.search(
-        r"\b(?:remote\s*\((?:us|u\.s\.|usa|united states|uk|eu|europe|canada|north america)"
-        r"(?:\s*/\s*(?:us|u\.s\.|uk|eu|canada|europe))*\)|remote\s*[-–]\s*(?:us|u\.s\.|uk|eu|canada)\b)",
+        r"\b(?:remote\s*\(\s*(?:us|u\.s\.|usa|united states|uk|eu|europe|americas?|canada|north america)"
+        r"(?:\s*(?:/|or|,)\s*(?:us|u\.s\.|uk|eu|europe|americas?|canada|north america))*\s*\)|"
+        r"remote\s*[-–]\s*(?:us|u\.s\.|uk|eu|canada|europe|americas?)\b)",
         blob,
         re.I,
     ):
-        if not re.search(r"\b(?:worldwide|anywhere|global|apac|asia|latam|africa)\b", blob):
+        if not CN_GEO_OK.search(blob):
             return False, "geo:remote-region-locked"
     return True, None
+
+
+def soft_demote(text: str, *, today: date | None = None) -> tuple[int | None, list[str]]:
+    """Score caps for opaque pay, trainer ceilings, one-shot infra, delayed starts."""
+    today = today or today_shanghai()
+    low = text.lower()
+    cap: int | None = None
+    tags: list[str] = []
+
+    def tighten(new_cap: int, tag: str) -> None:
+        nonlocal cap
+        cap = new_cap if cap is None else min(cap, new_cap)
+        if tag not in tags:
+            tags.append(tag)
+
+    # "Up to $X/hr" AI trainer / batch eval platforms without a transparent floor band.
+    if re.search(r"\bup to\s*\$\s*\d+", low) and not re.search(
+        r"\$\s*\d+\s*[-–/to]\s*\$?\s*\d+", low
+    ):
+        if re.search(
+            r"\b(?:trainer|evaluat(?:e|ing|ion)|coding agent|ai (?:coding )?agent|"
+            r"batch|task[- ]based|per (?:task|batch))\b",
+            low,
+        ):
+            tighten(SOFT_SCORE_CAP, "opaque-trainer-pay")
+
+    # Opaque cash / equity-bait founding without stated rate.
+    if re.search(r"\bfounding\b", low) and not re.search(r"\$\s*\d+", low):
+        tighten(SOFT_SCORE_CAP, "opaque-founding-pay")
+
+    # Batch/task settlement without ongoing hours language.
+    if re.search(r"\b(?:paid per (?:task|batch|study)|per completed task)\b", low):
+        if not re.search(r"\b(?:hours?\s+per\s+week|/hr|/hour|hourly|retainer)\b", low):
+            tighten(SOFT_SCORE_CAP, "batch-task-pay")
+
+    # One-shot pen-test / multi-tenant hardening then hours vanish.
+    if re.search(r"\bpen(?:etration)?\s*test\b", low) and re.search(
+        r"\b(?:prep(?:are)? for|one[\s-]?off|one[\s-]?shot|independent pen)\b", low
+    ):
+        tighten(SOFT_SCORE_CAP, "one-shot-infra")
+
+    # Delayed start beyond ~30 days from Asia/Shanghai run day.
+    horizon = today + timedelta(days=30)
+    for start in extract_start_dates(text, today=today):
+        if start > horizon:
+            tighten(SOFT_SCORE_CAP, f"delayed-start:{start.isoformat()}")
+            break
+
+    return cap, tags
 
 
 def boost_signals(text: str) -> tuple[int, list[str]]:
@@ -211,7 +452,18 @@ def boost_signals(text: str) -> tuple[int, list[str]]:
         score += 1
         if "remote" not in tags:
             tags.append("remote")
+    # Demote founding-engineer signal even when post survives hard filter.
+    if re.search(r"\bfounding (?:engineer|eng)\b", low):
+        score -= 2
+        if "founding-demote" not in tags:
+            tags.append("founding-demote")
     return score, tags
+
+
+def apply_score_cap(score: int, cap: int | None) -> int:
+    if cap is None:
+        return score
+    return max(1, min(score, cap))
 
 
 # --- Ingestion -----------------------------------------------------------------
@@ -253,27 +505,67 @@ def is_top_level_hiring_post(hit: dict[str, Any], story_id: str) -> bool:
         return False
 
 
+def find_top_level_comment_id(
+    hit: dict[str, Any],
+    story_id: str,
+    by_id: dict[str, dict[str, Any]],
+) -> str | None:
+    """Walk parent chain to the top-level hiring comment under the Who is hiring? story."""
+    cur: dict[str, Any] | None = hit
+    for _ in range(32):
+        if cur is None:
+            return None
+        parent = cur.get("parent_id")
+        try:
+            if int(parent) == int(story_id):
+                return str(cur.get("objectID"))
+        except (TypeError, ValueError):
+            return None
+        cur = by_id.get(str(parent))
+    return None
+
+
+def closed_top_level_ids(hits: list[dict[str, Any]], story_id: str) -> set[str]:
+    """Map 'role is now closed' replies (any depth) back to their hiring post."""
+    by_id = {str(h.get("objectID")): h for h in hits if h.get("objectID") is not None}
+    closed: set[str] = set()
+    for hit in hits:
+        text = strip_html(hit.get("comment_text") or "")
+        if not has_closed_signal(text):
+            continue
+        top_id = find_top_level_comment_id(hit, story_id, by_id)
+        if top_id:
+            closed.add(top_id)
+    return closed
+
+
 def ingest_hn() -> tuple[dict[str, Any], list[JobPost]]:
     story = find_latest_who_is_hiring()
     story_id = str(story["objectID"])
+    hits = fetch_thread_comments(story_id)
+    closed_ids = closed_top_level_ids(hits, story_id)
     posts: list[JobPost] = []
-    for hit in fetch_thread_comments(story_id):
+    for hit in hits:
         if not is_top_level_hiring_post(hit, story_id):
             continue
         text = strip_html(hit.get("comment_text") or "")
         if len(text) < 180 or not has_remote_signal(text):
             continue
         first = text.split("\n", 1)[0][:140]
+        oid = str(hit.get("objectID"))
+        meta = {"story_id": story_id, "story_title": str(story.get("title") or "")}
+        if oid in closed_ids:
+            meta["thread_closed"] = "1"
         posts.append(
             JobPost(
                 source="hn",
-                object_id=str(hit.get("objectID")),
+                object_id=oid,
                 title=first,
                 author=str(hit.get("author") or ""),
                 text=text,
                 created_at=str(hit.get("created_at") or ""),
                 url=HN_ITEM_URL.format(hit.get("objectID")),
-                meta={"story_id": story_id, "story_title": str(story.get("title") or "")},
+                meta=meta,
             )
         )
     return story, posts
@@ -392,14 +684,21 @@ def ingest_and_filter(
 
     kept: list[JobPost] = []
     dropped: list[JobPost] = []
+    today = today_shanghai()
     for post in raw_posts:
         region_hint = post.meta.get("region") or post.meta.get("location") or ""
-        ok, reason = hard_filter(post.text, region_hint=region_hint)
+        # Who-is-hiring child replies saying the role closed → drop before LLM.
+        if post.meta.get("thread_closed") == "1":
+            post.drop_reason = "closed:thread-reply-role-closed"
+            dropped.append(post)
+            continue
+        ok, reason = hard_filter(post.text, region_hint=region_hint, today=today)
         if not ok:
             post.drop_reason = reason
             dropped.append(post)
             continue
         post.boost_score, post.boost_tags = boost_signals(post.text)
+        post.score_cap, post.demote_tags = soft_demote(post.text, today=today)
         kept.append(post)
 
     kept.sort(key=lambda p: (-p.boost_score, p.created_at))
@@ -460,10 +759,20 @@ def normalize_cold_email(raw: str) -> str:
 
 def llm_score_post(post: JobPost, api_key: str, model: str, base_url: str) -> ScoredJob:
     system = (
-        "You are a senior technical hiring scout for a China-based engineer hunting "
+        "You are a senior technical hiring scout for a China-based (UTC+8) engineer hunting "
         "lowest-friction overseas remote USD ($2k–$5k/mo), preferring Part-time / Contract / "
-        "light Async FT. Be concrete. Reply with one JSON object only — no markdown fences."
+        "light Async FT. Be concrete. Reply with one JSON object only — no markdown fences. "
+        "Never invent emails or contacts not present in the post. "
+        "Score ≥7 ONLY when ALL hold: (1) async-friendly hours for UTC+8, "
+        "(2) geo/compliance viable for China or explicit Worldwide/Asia, "
+        "(3) cashflow fit — transparent Contract/PT ongoing hours, not unpaid PR funnels, "
+        "not opaque 'up to $X/hr' trainer platforms, not one-shot infra/pen-test gigs, "
+        "not closed/stale roles, not Founding Engineer + sync/equity traps. "
+        "Fail geo-locked, closed, founding-trap, or opaque/one-shot cashflow even if the stack is attractive — score ≤6."
     )
+    demote_note = ""
+    if post.demote_tags:
+        demote_note = f"\nHeuristic demote tags already flagged: {', '.join(post.demote_tags)} (treat as ≤6 unless clearly wrong).\n"
     user = f"""Candidate profile:
 {CANDIDATE_PROFILE}
 
@@ -472,14 +781,14 @@ Post:
 ---
 {post.text[:6500]}
 ---
-
-Score on: async friendliness + 0-to-1 systems match + contract/part-time flexibility (1–10).
+{demote_note}
+Score axes (1–10 overall): async friendliness · 0-to-1 systems match · contract/part-time flexibility · geo/compliance viability for CN · cashflow continuity (ongoing paid hours, not one-shot / unpaid PR funnel). Encode the unfair-advantage profile (US-client + 0-to-1 + AI agent) in cn_insight/cold email — do not invent contacts.
 
 Return exactly these JSON keys:
 {{
   "score": <int 1-10>,
   "engagement_mode": "Contract" | "Part-time" | "Full-time" | "Async",
-  "contact_info": "<email or apply URL>",
+  "contact_info": "<email or apply URL from the post only>",
   "cn_insight": "<exactly 2 plain Chinese sentences: 1) what the company does 2) which firefighting / delivery skill they lack>",
   "cold_email_draft": "<US-style short email: first line 'Subject: ...', then blank line, then exactly 3 sentences: (1) name the pain, (2) US-client + 0-to-1 trust signal, (3) GitHub CTA ({GITHUB_CTA}) + polite ask for 15-min async note or short video>"
 }}
@@ -507,6 +816,7 @@ Return exactly these JSON keys:
 
     parsed = extract_json_object(data["choices"][0]["message"]["content"])
     score = max(1, min(10, int(parsed.get("score") or 0)))
+    score = apply_score_cap(score, post.score_cap)
     return ScoredJob(
         post=post,
         score=score,
@@ -519,7 +829,8 @@ Return exactly these JSON keys:
 
 def heuristic_score(post: JobPost) -> ScoredJob:
     """Offline fallback — boost-ranked only; never claims LLM insight."""
-    base = 5 + min(4, post.boost_score // 2)
+    base = 5 + min(4, max(0, post.boost_score) // 2)
+    base = apply_score_cap(base, post.score_cap)
     emails = re.findall(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", post.text, flags=re.I)
     urls = re.findall(r"https?://[^\s)>\"]+", post.text)
     contact = emails[0] if emails else (post.meta.get("apply_url") or (urls[0] if urls else post.url))
@@ -573,7 +884,8 @@ def render_digest(
         "",
         "## Operating rules",
         "",
-        "Source over volume. Hard geo/sync blacklist before LLM. Cold outreach over ATS.",
+        "Source over volume. Hard geo/sync/closed/founding-trap blacklist before LLM; "
+        "soft-cap opaque pay / one-shot infra. Cold outreach over ATS.",
         "",
     ]
     if not scored:
@@ -609,12 +921,98 @@ def render_digest(
     return "\n".join(lines)
 
 
+# Offline calibration fixtures (Dec 2026 digest false positives). Expect drop or score <7.
+CALIBRATION_FIXTURES: list[tuple[str, str, str]] = [
+    (
+        "akademeia",
+        "Akademeia Technologies | Senior Full-Stack Engineer | Remote (Americas or Europe) | "
+        "Part-time contract, 10-15 hrs/week. Prep for an independent pen test. Starts January 2027.",
+        "drop",
+    ),
+    (
+        "clera",
+        "Freelance Senior Software Engineers — AI Coding Agent Evaluation (Remote, up to $100/hr). "
+        "Fully remote in 16 eligible countries. At least 10 hours per week. Apply: clera-labs.com",
+        "drop",
+    ),
+    (
+        "staysup",
+        "StaysUp | AI Engineer / Founding Engineer | REMOTE (2h CET overlap) | Full-time/Contract. "
+        "We don't read resumes. No public work? A pull request counts too. Apply: staysup.io/apply",
+        "drop",
+    ),
+    (
+        "flywheel-closed",
+        "Hello, The QA engineer role is now closed. But you can still check out other open roles.",
+        "drop",
+    ),
+    (
+        "worldwide-contract-keep",
+        "Acme Agents | Platform Engineer | REMOTE (worldwide) | Contract, hourly, 10-20 h/week. "
+        "Async-first. $60–90/hr. Build 0-to-1 AI agent workflows for US clients.",
+        "keep",
+    ),
+]
+
+
+def run_calibration_self_test(*, today: date | None = None) -> int:
+    """Return 0 if Clera/StaysUp/Akademeia-class fixtures drop and a clean keep still passes."""
+    today = today or today_shanghai()
+    failures: list[str] = []
+    results: list[dict[str, Any]] = []
+    for name, text, expect in CALIBRATION_FIXTURES:
+        ok, reason = hard_filter(text, today=today)
+        cap, demote = soft_demote(text, today=today)
+        boost, tags = boost_signals(text)
+        # Simulate heuristic path for keepers: must stay below KEEP_SCORE when demoted.
+        fake = JobPost(
+            source="fixture",
+            object_id=name,
+            title=name,
+            author=name,
+            text=text,
+            created_at="",
+            url="",
+            boost_score=boost,
+            boost_tags=tags,
+            demote_tags=demote,
+            score_cap=cap,
+        )
+        heur = heuristic_score(fake).score if ok else 0
+        status = "keep" if ok else "drop"
+        results.append(
+            {
+                "name": name,
+                "expect": expect,
+                "status": status,
+                "reason": reason,
+                "score_cap": cap,
+                "demote_tags": demote,
+                "heuristic_score": heur,
+            }
+        )
+        if expect == "drop" and ok:
+            failures.append(f"{name}: expected drop, kept (cap={cap}, heur={heur})")
+        if expect == "keep" and not ok:
+            failures.append(f"{name}: expected keep, dropped ({reason})")
+        if expect == "keep" and ok and heur < 1:
+            failures.append(f"{name}: keep fixture produced empty score")
+    payload = {"ok": not failures, "failures": failures, "results": results}
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if not failures else 1
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="AsyncScout Step 1 — remote USD opportunity digester")
     p.add_argument("--limit", type=int, default=30, help="Max posts through LLM after hard filter (default 30)")
     p.add_argument("--out", type=Path, default=None, help="Output Markdown path (default digests/digest_YYYY-MM-DD.md)")
     p.add_argument("--heuristic", action="store_true", help="Skip LLM; emit boost-ranked heuristic digest")
     p.add_argument("--filter-report", action="store_true", help="Print hard-filter stats and exit")
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline Clera/StaysUp/Akademeia calibration fixtures and exit",
+    )
     p.add_argument("--model", default=None, help="Chat model (default ASYNCSCOUT_MODEL or gpt-4o-mini)")
     p.add_argument("--keep-below", action="store_true", help=f"Include scores <{KEEP_SCORE} in digest (debug)")
     p.add_argument(
@@ -628,6 +1026,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = parse_args(argv)
+    if args.self_test:
+        return run_calibration_self_test()
+
     sources = [s.strip().lower() for s in args.sources.split(",") if s.strip()]
     for s in sources:
         if s not in {"hn", "wwr", "remoteok"}:
@@ -650,9 +1051,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.filter_report:
         tag_hist: dict[str, int] = {}
+        demote_hist: dict[str, int] = {}
+        capped = 0
         for post in kept:
             for t in post.boost_tags or ["(none)"]:
                 tag_hist[t] = tag_hist.get(t, 0) + 1
+            for t in post.demote_tags or []:
+                demote_hist[t] = demote_hist.get(t, 0) + 1
+            if post.score_cap is not None:
+                capped += 1
         reasons: dict[str, int] = {}
         for post in dropped:
             key = (post.drop_reason or "unknown").split(":")[0]
@@ -660,6 +1067,12 @@ def main(argv: list[str] | None = None) -> int:
         by_source_kept = {}
         for post in kept:
             by_source_kept[post.source] = by_source_kept.get(post.source, 0) + 1
+        # Spot-check known false-positive companies still in the kept set.
+        fp_kept = [
+            {"id": p.object_id, "title": p.title[:120], "source": p.source}
+            for p in kept
+            if re.search(r"\b(?:clera|staysup|akademeia|flywheel)\b", f"{p.title}\n{p.text}", re.I)
+        ]
         print(
             json.dumps(
                 {
@@ -668,7 +1081,10 @@ def main(argv: list[str] | None = None) -> int:
                     "kept_by_source": by_source_kept,
                     "raw_by_source": source_counts,
                     "boost_tags": tag_hist,
+                    "demote_tags": demote_hist,
+                    "score_capped": capped,
                     "drop_reasons": reasons,
+                    "false_positive_class_still_kept": fp_kept,
                 },
                 indent=2,
                 ensure_ascii=False,
