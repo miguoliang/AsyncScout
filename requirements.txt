@@ -1,0 +1,2 @@
+# AsyncScout Step 1 uses the Python standard library only (urllib, xml, json, re).
+# Python 3.10+ required. No pip install needed for the MVP.
