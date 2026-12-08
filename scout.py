@@ -68,6 +68,10 @@ GEO_DROP = [
     r"\bcanada[\s-]?only\b",
     r"\bus\/canada only\b",
     r"\bmust be (?:located|based|living) in (?:the )?(?:us|u\.s\.|united states|usa|canada|uk|eu|europe|americas?)\b",
+    # RemoteOK / apply-form: "On-site or remote, based in Palo Alto, California, United States."
+    r"\bbased in [^.\n]{0,80}\b(?:united states|u\.s\.a?\.?|usa)\b",
+    r"\b(?:on[\s-]?site|onsite) or remote\b[^.\n]{0,80}\b(?:united states|u\.s\.a?\.?|usa|california)\b",
+    r"\bremote or (?:on[\s-]?site|onsite)\b[^.\n]{0,80}\b(?:united states|u\.s\.a?\.?|usa|california)\b",
     r"\bus work authorization required\b",
     r"\bmust have (?:us|u\.s\.) work authorization\b",
     r"\beu[\s-]?only\b",
@@ -94,11 +98,36 @@ GEO_DROP = [
 GEO_ALLOWLIST_CUES = [
     r"\b\d{1,2}\s+eligible countries\b",
     r"\beligible countries\b",
+    r"\beligible (?:locations|regions|markets)\b",
     r"\bmust be (?:based|located|living) in one of\b",
     r"\bcountry (?:allowlist|whitelist|list)\b",
     r"\bwhere (?:do )?you (?:currently )?live\b",
     r"\bsomewhere else\b",
+    r"\bcountries? (?:we|where we) (?:hire|support|employ|accept)\b",
 ]
+
+# RemoteOK `location` / WWR region values that lock out CN unless Worldwide/CN/Asia said.
+REGION_HINT_GEO_LOCK = frozenset(
+    {
+        "europe",
+        "eu",
+        "uk",
+        "emea",
+        "north america",
+        "americas",
+        "america",
+        "oceania",
+        "australia",
+        "latin america",
+        "latam",
+        "usa",
+        "us",
+        "u.s.",
+        "u.s.a.",
+        "united states",
+        "canada",
+    }
+)
 
 CN_GEO_OK = re.compile(
     r"\b(?:china|\bcn\b|worldwide|anywhere in the world|global(?:ly)?|"
@@ -367,6 +396,9 @@ def hard_filter(text: str, *, region_hint: str = "", today: date | None = None) 
             return False, f"geo:{pat}"
     if geo_allowlist_excludes_cn(blob):
         return False, "geo:country-allowlist-excludes-cn"
+    hint = region_hint.strip().lower()
+    if hint in REGION_HINT_GEO_LOCK and not CN_GEO_OK.search(blob):
+        return False, "geo:region-hint-locked"
     for pat in SYNC_DROP:
         if re.search(pat, blob, re.I):
             return False, f"sync:{pat}"
@@ -922,7 +954,8 @@ def render_digest(
 
 
 # Offline calibration fixtures (Dec 2026 digest false positives). Expect drop or score <7.
-CALIBRATION_FIXTURES: list[tuple[str, str, str]] = [
+# Optional 4th field: region_hint (RemoteOK location / WWR region).
+CALIBRATION_FIXTURES: list[tuple[str, str, str] | tuple[str, str, str, str]] = [
     (
         "akademeia",
         "Akademeia Technologies | Senior Full-Stack Engineer | Remote (Americas or Europe) | "
@@ -934,6 +967,28 @@ CALIBRATION_FIXTURES: list[tuple[str, str, str]] = [
         "Freelance Senior Software Engineers — AI Coding Agent Evaluation (Remote, up to $100/hr). "
         "Fully remote in 16 eligible countries. At least 10 hours per week. Apply: clera-labs.com",
         "drop",
+    ),
+    (
+        "clera-remoteok",
+        "Clera | Developer Relations | Remote | Palo Alto\n"
+        "Tags: dev, technical, education, cloud, content writing, digital nomad\n"
+        "Apply: https://remoteOK.com/remote-jobs/remote-developer-relations-clera-1138631\n\n"
+        "Build and nurture a developer community around an AI infrastructure platform. "
+        "Salary range: $60,000 to $100,000 annually. Visa sponsorship is not available. "
+        "Location On-site or remote, based in Palo Alto, California, United States.",
+        "drop",
+        "Palo Alto",
+    ),
+    (
+        "clera-remoteok-trainer",
+        "Clera Labs | AI Coding Agent Evaluation | Remote |\n"
+        "Tags: ai, python, llm\n"
+        "Apply: https://clera-labs.com\n\n"
+        "Freelance Senior Software Engineers — AI Coding Agent Evaluation (Remote, up to $100/hr via Sovrano). "
+        "Fully remote in 16 eligible countries. Where do you currently live? Somewhere else? "
+        "At least 10 hours per week.",
+        "drop",
+        "",
     ),
     (
         "staysup",
@@ -960,8 +1015,10 @@ def run_calibration_self_test(*, today: date | None = None) -> int:
     today = today or today_shanghai()
     failures: list[str] = []
     results: list[dict[str, Any]] = []
-    for name, text, expect in CALIBRATION_FIXTURES:
-        ok, reason = hard_filter(text, today=today)
+    for fixture in CALIBRATION_FIXTURES:
+        name, text, expect = fixture[0], fixture[1], fixture[2]
+        region_hint = fixture[3] if len(fixture) > 3 else ""
+        ok, reason = hard_filter(text, region_hint=region_hint, today=today)
         cap, demote = soft_demote(text, today=today)
         boost, tags = boost_signals(text)
         # Simulate heuristic path for keepers: must stay below KEEP_SCORE when demoted.
