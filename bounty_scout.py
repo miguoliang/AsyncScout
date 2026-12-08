@@ -1,0 +1,1213 @@
+#!/usr/bin/env python3
+"""AsyncScout bounty digest — multi-source freelance/bounty scout → hard filter → LLM.
+
+Sources: HN Freelancer (Algolia), Reddit (r/forhire, r/freelance_forhire, r/SideProject),
+optional CUSTOM_BOUNTY_RSS. Stdlib only. OpenAI-compatible chat API for structured scoring.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
+HN_ITEM_URL = "https://news.ycombinator.com/item?id={}"
+REDDIT_SUBS = ("forhire", "freelance_forhire", "SideProject")
+USER_AGENT = "AsyncScoutBounty/0.1 (+https://github.com/miguoliang/AsyncScout; bounty digest)"
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        os.environ.setdefault(key.strip(), val.strip().strip("'").strip('"'))
+
+
+# Env-backed defaults must follow load_dotenv so `.env` wins over empty process env.
+load_dotenv()
+
+DEFAULT_MODEL = os.environ.get("ASYNCSCOUT_MODEL", "gpt-4o-mini")
+DEFAULT_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+KEEP_SCORE = 7
+SOFT_SCORE_CAP = 6  # demotions must not reach morning-send threshold
+GITHUB_CTA = os.environ.get("ASYNCSCOUT_GITHUB", "https://github.com/miguoliang")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+FRESHNESS_DAYS = 14
+MIN_BUDGET_TOTAL = 1000
+MIN_HOURLY = 40
+
+CANDIDATE_PROFILE = (
+    "China-based (UTC+8) senior full-stack / AI engineer hunting $1,000–$5,000+ "
+    "0-to-1 delivery bounties (AI Agent/workflows, full-stack Web/SaaS MVP, "
+    "scraping/data pipelines). Prefer 1–4 week fixed-price or milestone gigs. "
+    "Unfair advantage: 15+ years shipping complex systems; prior US-client delivery; "
+    "fluent English/async norms; actively building AI Agent skills. "
+    "Morning review budget ~15 minutes."
+)
+
+# Seekers / "for hire" supply posts — keep hiring/client demand only.
+SEEKER_DROP = [
+    r"\[for\s*hire\]",
+    r"\[hire\s*me\]",
+    r"\bseeking\s+work\b",
+    r"\bavailable\s+for\s+hire\b",
+    r"\blooking\s+for\s+work\b",
+    r"\blooking\s+for\s+(?:a\s+)?(?:gigs?|clients?|projects?)\b",
+    r"\bi(?:'m| am) (?:a |an )?(?:available|freelance|freelancer)\b.{0,40}\bhire\b",
+    r"\bhire me\b",
+    r"\bopen (?:to|for) (?:work|contracts?|gigs?)\b",
+]
+
+# Hard drop: geo lock / compliance / on-site / equity-only traps.
+GEO_COMPLIANCE_DROP = [
+    r"\bus[\s-]?only\b",
+    r"\bunited states only\b",
+    r"\bus\/canada only\b",
+    r"\bmust be (?:located|based|living) in (?:the )?(?:us|u\.s\.|united states|usa|canada|uk|eu|europe)\b",
+    r"\bus work authorization required\b",
+    r"\bmust have (?:us|u\.s\.) work authorization\b",
+    r"\beu[\s-]?only\b",
+    r"\beurope only\b",
+    r"\buk[\s-]?only\b",
+    r"\buk\/eu only\b",
+    r"\beea only\b",
+    r"\bnorth america only\b",
+    r"\bonsite only\b",
+    r"\bon[\s-]?site only\b",
+    r"\bin[\s-]?office only\b",
+    r"\bno remote\b",
+    r"\bnot remote\b",
+    r"\b(?:must be |requires? |need(?:s)? to be )?on[\s-]?site\b",
+    r"\b(?:must be |requires? )?in[\s-]?office\b",
+    r"\bw2\b",
+    r"\bssn\b",
+    r"\bsocial security number\b",
+    r"\bequity[\s-]?only\b",
+    r"\brev(?:enue)?[\s-]?share[\s-]?only\b",
+    r"\bunpaid\s+trial\b",
+    r"\bfree\s+trial\s+(?:period|project)\b",
+]
+
+CLOSED_DROP = [
+    r"\b(?:the |this )?(?:gig|project|role|position|job|bounty|listing) is now closed\b",
+    r"\b(?:gig|project|role|position|job|bounty|listing) (?:is |has been )?(?:now )?closed\b",
+    r"\bno longer (?:accepting|looking|hiring)\b",
+    r"\b(?:we've|we have) (?:filled|closed|hired)\b",
+    r"\b(?:position|gig|project|role) (?:has been |is )?filled\b",
+    r"\bhiring (?:for this )?(?:gig|project|role )?is closed\b",
+    r"\bthis (?:gig|project|role) has been filled\b",
+    r"\b(?:taken|filled|closed)\s*[!.]?\s*$",
+]
+
+BOOST_PATTERNS = [
+    (r"\bmvp\b", 2, "mvp"),
+    (r"\b0[\s-]?to[\s-]?1\b|\bzero[\s-]to[\s-]one\b|\bfrom scratch\b|\bgreen[\s-]?field\b", 3, "0-to-1"),
+    (r"\bprototype\b", 2, "prototype"),
+    (r"\bai\s+agents?\b|\bagentic\b|\bllm\b|\blangchain\b|\brag\b", 3, "ai-agent"),
+    (r"\bworkflow\b", 2, "workflow"),
+    (r"\bscrap(?:e|ing|er)\b", 2, "scraping"),
+    (r"\bdata\s+pipeline\b|\betl\b", 2, "data-pipeline"),
+    (r"\bfixed[\s-]price\b|\bfixed[\s-]fee\b|\bflat\s+(?:rate|fee)\b", 2, "fixed-price"),
+    (r"\bmilestone\b", 2, "milestone"),
+    (r"\bfull[\s-]?stack\b|\bsaas\b", 1, "fullstack-saas"),
+]
+
+CLARITY_LEVELS = ("Clear Spec", "Idea Stage")
+
+
+@dataclass
+class BountyPost:
+    source: str  # hn_freelancer | reddit | rss
+    object_id: str
+    title: str
+    author: str
+    text: str
+    created_at: str
+    url: str
+    boost_score: int = 0
+    boost_tags: list[str] = field(default_factory=list)
+    demote_tags: list[str] = field(default_factory=list)
+    score_cap: int | None = None
+    drop_reason: str | None = None
+    meta: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class ScoredBounty:
+    post: BountyPost
+    score: int
+    estimated_budget: str
+    clarity_level: str
+    contact_info: str
+    cn_insight: str
+    proposal_draft: str
+
+
+def http_get_bytes(url: str, timeout: float = 45.0, headers: dict[str, str] | None = None) -> bytes:
+    hdrs = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def http_get_json(url: str, timeout: float = 45.0, headers: dict[str, str] | None = None) -> Any:
+    return json.loads(http_get_bytes(url, timeout=timeout, headers=headers).decode("utf-8"))
+
+
+def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float = 90.0) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def strip_html(raw: str) -> str:
+    text = html.unescape(raw or "")
+    text = re.sub(r"<p>", "\n\n", text, flags=re.I)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+def today_shanghai(now: datetime | None = None) -> date:
+    when = now or datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(SHANGHAI).date()
+
+
+def parse_created_at(value: str) -> datetime | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        try:
+            return datetime.fromtimestamp(int(raw), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(value).astimezone(timezone.utc)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def has_closed_signal(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(pat, low, re.I) for pat in CLOSED_DROP)
+
+
+def is_seeker_post(title: str, text: str) -> bool:
+    blob = f"{title}\n{text}".lower()
+    # Explicit hiring / looking-for-dev signals win over generic "available".
+    hiring = bool(
+        re.search(
+            r"\[hiring\]|\b(?:looking|seeking)\s+for\s+(?:a\s+)?(?:dev|developer|engineer|freelancer|"
+            r"contractor|full[\s-]?stack|someone)\b|\b(?:need|needs|wanted)\s+(?:a\s+)?(?:dev|developer|"
+            r"engineer|freelancer)\b|\bhiring\b",
+            blob,
+            re.I,
+        )
+    )
+    if hiring and not re.search(r"\[for\s*hire\]|\[hire\s*me\]", blob, re.I):
+        return False
+    return any(re.search(pat, blob, re.I) for pat in SEEKER_DROP)
+
+
+def extract_budget_signals(text: str) -> tuple[float | None, float | None]:
+    """Return (total_budget_usd, hourly_usd) best-effort from free text."""
+    low = text.lower().replace(",", "")
+    total: float | None = None
+    hourly: float | None = None
+    hourly_spans: list[tuple[int, int]] = []
+
+    for match in re.finditer(
+        r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?\s*(?:[-–/to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?\s*"
+        r"(?:/\s*hr|/hr|/hour|per\s*hour|an\s*hour|hourly)",
+        low,
+        re.I,
+    ):
+        lo = float(match.group(1))
+        if match.group(2):
+            lo *= 1000
+        hi = float(match.group(3)) if match.group(3) else lo
+        if match.group(4):
+            hi *= 1000
+        hourly = hi if hourly is None else max(hourly, hi)
+        hourly_spans.append(match.span())
+
+    def overlaps_hourly(span: tuple[int, int]) -> bool:
+        a, b = span
+        return any(a < hb and b > ha for ha, hb in hourly_spans)
+
+    for match in re.finditer(
+        r"\$\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?(?:\s*[-–to]\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?)?"
+        r"(?!\s*(?:/\s*hr|/hr|/hour|per\s*hour|an\s*hour|hourly))",
+        low,
+        re.I,
+    ):
+        if overlaps_hourly(match.span()):
+            continue
+        lo = float(match.group(1))
+        if match.group(2):
+            lo *= 1000
+        hi = float(match.group(3)) if match.group(3) else lo
+        if match.group(4):
+            hi *= 1000
+        # Ignore tiny tip-like amounts that are clearly not project totals when another total exists.
+        candidate = max(lo, hi)
+        if candidate < 50 and total is not None:
+            continue
+        total = candidate if total is None else max(total, candidate)
+
+    # "budget is 800" / "budget: 1500 USD" without $
+    for match in re.finditer(
+        r"\bbudget(?:\s+is|\s*[:=])?\s*\$?\s*(\d+(?:\.\d+)?)(?!\d)\s*(k\b)?(?:\s*(?:usd|dollars?))?\b",
+        low,
+        re.I,
+    ):
+        val = float(match.group(1))
+        if match.group(2):
+            val *= 1000
+        total = val if total is None else max(total, val)
+
+    return total, hourly
+
+
+def hard_filter_bounty(
+    title: str,
+    text: str,
+    *,
+    created_at: str = "",
+    today: date | None = None,
+) -> tuple[bool, str | None]:
+    """Return (keep, drop_reason). True means pass to LLM stage."""
+    today = today or today_shanghai()
+    blob = f"{title}\n{text}"
+    low = blob.lower()
+
+    if is_seeker_post(title, text):
+        return False, "role:seeker-for-hire"
+
+    for pat in GEO_COMPLIANCE_DROP:
+        if re.search(pat, low, re.I):
+            return False, f"geo-compliance:{pat}"
+
+    if has_closed_signal(blob):
+        return False, "closed:filled-or-closed-signal"
+
+    total, hourly = extract_budget_signals(blob)
+    if total is not None and total < MIN_BUDGET_TOTAL:
+        return False, f"budget:total-below-{MIN_BUDGET_TOTAL}:{total:g}"
+    if hourly is not None and hourly < MIN_HOURLY:
+        return False, f"budget:hourly-below-{MIN_HOURLY}:{hourly:g}"
+
+    created = parse_created_at(created_at)
+    if created is not None:
+        age_days = (today - created.astimezone(SHANGHAI).date()).days
+        if age_days > FRESHNESS_DAYS:
+            return False, f"stale:older-than-{FRESHNESS_DAYS}d:{age_days}d"
+
+    return True, None
+
+
+def soft_demote_bounty(text: str) -> tuple[int | None, list[str]]:
+    """Cap CSS polish / WP-Shopify installs / unlabeled data-entry grunt."""
+    low = text.lower()
+    cap: int | None = None
+    tags: list[str] = []
+
+    def tighten(new_cap: int, tag: str) -> None:
+        nonlocal cap
+        cap = new_cap if cap is None else min(cap, new_cap)
+        if tag not in tags:
+            tags.append(tag)
+
+    if re.search(
+        r"\b(?:css\s+only|pure\s+css|front[\s-]?end\s+polish|ui\s+polish|pixel[\s-]?perfect|"
+        r"style(?:sheet)?\s+tweak|cosmetic\s+(?:fix|tweaks?))\b",
+        low,
+    ) and not re.search(r"\b(?:full[\s-]?stack|backend|api|mvp|0[\s-]?to[\s-]?1|ai\s+agent)\b", low):
+        tighten(SOFT_SCORE_CAP, "css-front-polish")
+
+    if re.search(
+        r"\b(?:wordpress|wp[\s-]?theme|shopify\s+theme|shopify\s+template|"
+        r"elementor|wix|squarespace)\b",
+        low,
+    ) and re.search(r"\b(?:install|theme|template|plugin|setup|configure)\b", low):
+        if not re.search(r"\b(?:custom\s+app|saas|api|automation|ai\s+agent|from\s+scratch)\b", low):
+            tighten(SOFT_SCORE_CAP, "wp-shopify-template")
+
+    if re.search(
+        r"\b(?:data[\s-]?entry|copy[\s-]?paste|manual\s+label(?:l?ing)?|"
+        r"unlabeled\s+data|spreadsheet\s+cleanup)\b",
+        low,
+    ) and not re.search(r"\b(?:pipeline|etl|scrap(?:e|ing)|automation|ml|ai)\b", low):
+        tighten(SOFT_SCORE_CAP, "data-entry-grunt")
+
+    return cap, tags
+
+
+def boost_signals(text: str) -> tuple[int, list[str]]:
+    low = text.lower()
+    score = 0
+    tags: list[str] = []
+    for pat, pts, tag in BOOST_PATTERNS:
+        if re.search(pat, low, re.I):
+            score += pts
+            if tag not in tags:
+                tags.append(tag)
+    return score, tags
+
+
+def apply_score_cap(score: int, cap: int | None) -> int:
+    if cap is None:
+        return score
+    return max(1, min(score, cap))
+
+
+# --- Ingestion -----------------------------------------------------------------
+
+
+def find_latest_freelancer_thread() -> dict[str, Any]:
+    params = urllib.parse.urlencode(
+        {
+            "query": "Freelancer Seeking freelancer",
+            "tags": "story,ask_hn",
+            "hitsPerPage": "30",
+        }
+    )
+    data = http_get_json(f"{ALGOLIA_SEARCH}?{params}")
+    for hit in data.get("hits", []):
+        title = hit.get("title") or ""
+        low = title.lower()
+        if "who wants to be hired" in low or "who is hiring" in low:
+            continue
+        if re.search(r"freelancer\?", low) or re.search(r"seeking\s+freelancer", low):
+            return hit
+    # Fallback: monthly Freelancer? threads often titled "Ask HN: Freelancer? ..."
+    params2 = urllib.parse.urlencode({"query": "Ask HN: Freelancer?", "tags": "story", "hitsPerPage": "20"})
+    data2 = http_get_json(f"{ALGOLIA_SEARCH}?{params2}")
+    for hit in data2.get("hits", []):
+        title = (hit.get("title") or "").lower()
+        if "freelancer?" in title and "who wants to be hired" not in title:
+            return hit
+    raise RuntimeError("No Ask HN Freelancer? / Seeking freelancer? story found via Algolia")
+
+
+def fetch_thread_comments(story_id: str, max_pages: int = 20) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    page = 0
+    while page < max_pages:
+        params = urllib.parse.urlencode(
+            {"tags": f"comment,story_{story_id}", "hitsPerPage": "100", "page": str(page)}
+        )
+        data = http_get_json(f"{ALGOLIA_SEARCH}?{params}")
+        batch = data.get("hits") or []
+        if not batch:
+            break
+        hits.extend(batch)
+        if page + 1 >= int(data.get("nbPages") or 1):
+            break
+        page += 1
+    return hits
+
+
+def is_top_level_post(hit: dict[str, Any], story_id: str) -> bool:
+    parent = hit.get("parent_id")
+    try:
+        return int(parent) == int(story_id)
+    except (TypeError, ValueError):
+        return False
+
+
+def find_top_level_comment_id(
+    hit: dict[str, Any],
+    story_id: str,
+    by_id: dict[str, dict[str, Any]],
+) -> str | None:
+    cur: dict[str, Any] | None = hit
+    for _ in range(32):
+        if cur is None:
+            return None
+        parent = cur.get("parent_id")
+        try:
+            if int(parent) == int(story_id):
+                return str(cur.get("objectID"))
+        except (TypeError, ValueError):
+            return None
+        cur = by_id.get(str(parent))
+    return None
+
+
+def closed_top_level_ids(hits: list[dict[str, Any]], story_id: str) -> set[str]:
+    by_id = {str(h.get("objectID")): h for h in hits if h.get("objectID") is not None}
+    closed: set[str] = set()
+    for hit in hits:
+        text = strip_html(hit.get("comment_text") or "")
+        if not has_closed_signal(text):
+            continue
+        top_id = find_top_level_comment_id(hit, story_id, by_id)
+        if top_id:
+            closed.add(top_id)
+    return closed
+
+
+def is_hn_client_post(text: str) -> bool:
+    """HN Freelancer threads mix SEEKING WORK and SEEKING FREELANCER — keep client side."""
+    low = text.lower()
+    if re.search(r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]", low):
+        # Explicit client header wins when both appear (rare).
+        if re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]", low):
+            # Prefer the first header cue.
+            work_pos = re.search(r"seeking\s+work|available\s+for\s+hire|\[for\s*hire\]", low)
+            hire_pos = re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]", low)
+            if work_pos and hire_pos and hire_pos.start() < work_pos.start():
+                return True
+            return False
+        return False
+    if re.search(r"seeking\s+freelancer|seeking\s+dev|looking\s+to\s+hire|\[hiring\]|need(?:s)?\s+a\s+(?:dev|freelancer)", low):
+        return True
+    # Default: short seeker bios vs project briefs — require hire-ish language.
+    return bool(re.search(r"\bhire\b|\bbudget\b|\bproject\b|\bmvp\b|\bfixed\b", low))
+
+
+def ingest_hn_freelancer() -> tuple[dict[str, Any], list[BountyPost]]:
+    story = find_latest_freelancer_thread()
+    story_id = str(story["objectID"])
+    hits = fetch_thread_comments(story_id)
+    closed_ids = closed_top_level_ids(hits, story_id)
+    posts: list[BountyPost] = []
+    for hit in hits:
+        if not is_top_level_post(hit, story_id):
+            continue
+        text = strip_html(hit.get("comment_text") or "")
+        if len(text) < 80:
+            continue
+        if not is_hn_client_post(text):
+            continue
+        first = text.split("\n", 1)[0][:140]
+        oid = str(hit.get("objectID"))
+        meta = {"story_id": story_id, "story_title": str(story.get("title") or "")}
+        if oid in closed_ids:
+            meta["thread_closed"] = "1"
+        posts.append(
+            BountyPost(
+                source="hn_freelancer",
+                object_id=oid,
+                title=first,
+                author=str(hit.get("author") or ""),
+                text=text,
+                created_at=str(hit.get("created_at") or ""),
+                url=HN_ITEM_URL.format(hit.get("objectID")),
+                meta=meta,
+            )
+        )
+    return story, posts
+
+
+def ingest_reddit(subreddit: str, limit: int = 50) -> list[BountyPost]:
+    url = f"https://www.reddit.com/r/{subreddit}/new.json?limit={limit}&raw_json=1"
+    data = http_get_json(url)
+    children = (((data or {}).get("data") or {}).get("children")) or []
+    posts: list[BountyPost] = []
+    for child in children:
+        row = child.get("data") or {}
+        if row.get("stickied"):
+            continue
+        title = str(row.get("title") or "")
+        body = strip_html(str(row.get("selftext") or ""))
+        text = f"{title}\n\n{body}".strip()
+        created = row.get("created_utc")
+        created_at = ""
+        if created is not None:
+            try:
+                created_at = datetime.fromtimestamp(float(created), tz=timezone.utc).isoformat()
+            except (TypeError, ValueError, OSError, OverflowError):
+                created_at = str(created)
+        permalink = str(row.get("permalink") or "")
+        link = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else str(row.get("url") or "")
+        posts.append(
+            BountyPost(
+                source="reddit",
+                object_id=str(row.get("id") or link or title),
+                title=title or f"r/{subreddit} post",
+                author=str(row.get("author") or "reddit"),
+                text=text,
+                created_at=created_at,
+                url=link,
+                meta={"subreddit": subreddit},
+            )
+        )
+    return posts
+
+
+def _rss_text(el: ET.Element | None) -> str:
+    if el is None:
+        return ""
+    if el.text:
+        return el.text.strip()
+    # Atom often nests text in child nodes.
+    parts = [t.strip() for t in el.itertext() if t and t.strip()]
+    return " ".join(parts)
+
+
+def _local(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1]
+    return tag
+
+
+def ingest_custom_rss(feed_url: str, limit: int = 40) -> list[BountyPost]:
+    raw = http_get_bytes(feed_url)
+    root = ET.fromstring(raw)
+    posts: list[BountyPost] = []
+
+    # RSS 2.0
+    channel = None
+    for el in root.iter():
+        if _local(el.tag) == "channel":
+            channel = el
+            break
+    if channel is not None:
+        items = [c for c in list(channel) if _local(c.tag) == "item"]
+        for item in items[:limit]:
+            title = desc = link = pub = ""
+            for child in list(item):
+                name = _local(child.tag)
+                if name == "title":
+                    title = _rss_text(child)
+                elif name == "description":
+                    desc = strip_html(_rss_text(child))
+                elif name == "link":
+                    link = _rss_text(child)
+                elif name == "pubDate":
+                    pub = _rss_text(child)
+            created = ""
+            if pub:
+                try:
+                    created = parsedate_to_datetime(pub).astimezone(timezone.utc).isoformat()
+                except (TypeError, ValueError, IndexError):
+                    created = pub
+            text = f"{title}\n\n{desc}".strip()
+            posts.append(
+                BountyPost(
+                    source="rss",
+                    object_id=link or title,
+                    title=title or "RSS bounty",
+                    author="rss",
+                    text=text,
+                    created_at=created,
+                    url=link,
+                    meta={"feed": feed_url},
+                )
+            )
+        return posts
+
+    # Atom
+    entries = [el for el in root.iter() if _local(el.tag) == "entry"]
+    for entry in entries[:limit]:
+        title = summary = link = updated = ""
+        for child in list(entry):
+            name = _local(child.tag)
+            if name == "title":
+                title = _rss_text(child)
+            elif name in {"summary", "content"}:
+                summary = strip_html(_rss_text(child))
+            elif name == "link":
+                href = child.attrib.get("href") or _rss_text(child)
+                if href and (not link or child.attrib.get("rel") == "alternate"):
+                    link = href
+            elif name in {"updated", "published"}:
+                updated = _rss_text(child)
+        text = f"{title}\n\n{summary}".strip()
+        posts.append(
+            BountyPost(
+                source="rss",
+                object_id=link or title,
+                title=title or "Atom bounty",
+                author="rss",
+                text=text,
+                created_at=updated,
+                url=link,
+                meta={"feed": feed_url},
+            )
+        )
+    return posts
+
+
+def ingest_and_filter(
+    *,
+    sources: list[str],
+    limit: int | None = None,
+) -> tuple[dict[str, Any], list[BountyPost], list[BountyPost]]:
+    story: dict[str, Any] = {"title": "(multi-source bounty)", "objectID": ""}
+    raw_posts: list[BountyPost] = []
+
+    if "hn" in sources or "hn_freelancer" in sources:
+        try:
+            story, hn_posts = ingest_hn_freelancer()
+            raw_posts.extend(hn_posts)
+        except Exception as exc:  # noqa: BLE001
+            print(f"HN Freelancer ingest failed: {exc}", file=sys.stderr)
+
+    if "reddit" in sources:
+        for sub in REDDIT_SUBS:
+            try:
+                raw_posts.extend(ingest_reddit(sub))
+            except Exception as exc:  # noqa: BLE001
+                print(f"Reddit r/{sub} ingest failed: {exc}", file=sys.stderr)
+
+    if "rss" in sources:
+        feed = (os.environ.get("CUSTOM_BOUNTY_RSS") or "").strip()
+        if feed:
+            try:
+                raw_posts.extend(ingest_custom_rss(feed))
+            except Exception as exc:  # noqa: BLE001
+                print(f"CUSTOM_BOUNTY_RSS ingest failed: {exc}", file=sys.stderr)
+
+    kept: list[BountyPost] = []
+    dropped: list[BountyPost] = []
+    today = today_shanghai()
+    for post in raw_posts:
+        if post.meta.get("thread_closed") == "1":
+            post.drop_reason = "closed:thread-reply-filled"
+            dropped.append(post)
+            continue
+        ok, reason = hard_filter_bounty(
+            post.title,
+            post.text,
+            created_at=post.created_at,
+            today=today,
+        )
+        if not ok:
+            post.drop_reason = reason
+            dropped.append(post)
+            continue
+        post.boost_score, post.boost_tags = boost_signals(f"{post.title}\n{post.text}")
+        post.score_cap, post.demote_tags = soft_demote_bounty(f"{post.title}\n{post.text}")
+        kept.append(post)
+
+    kept.sort(key=lambda p: (-p.boost_score, p.created_at))
+    if limit is not None:
+        kept = kept[:limit]
+    return story, kept, dropped
+
+
+# --- LLM ----------------------------------------------------------------------
+
+
+def extract_json_object(content: str) -> dict[str, Any]:
+    content = content.strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```(?:json)?\s*", "", content)
+        content = re.sub(r"\s*```$", "", content)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", content, re.S)
+        if not match:
+            raise
+        return json.loads(match.group(0))
+
+
+def normalize_clarity_level(raw: str, text: str) -> str:
+    cleaned = (raw or "").strip().lower()
+    if "idea" in cleaned:
+        return "Idea Stage"
+    if "clear" in cleaned:
+        return "Clear Spec"
+    # Heuristic fallback
+    low = text.lower()
+    if re.search(r"\b(?:not sure|vague|exploring|brainstorm|idea stage|early idea)\b", low):
+        return "Idea Stage"
+    if re.search(r"\b(?:mvp|milestone|spec|requirements?|deliverables?|fixed[\s-]price)\b", low):
+        return "Clear Spec"
+    return "Idea Stage"
+
+
+def normalize_cn_insight(raw: str) -> str:
+    text = re.sub(r"\s+", " ", (raw or "").strip())
+    parts = [p.strip() for p in re.split(r"(?<=[。！？])", text) if p.strip()]
+    if len(parts) >= 2:
+        return "".join(parts[:2])
+    if parts:
+        return parts[0]
+    return text
+
+
+def normalize_proposal(raw: str, clarity: str) -> str:
+    draft = (raw or "").strip()
+    if "Subject:" not in draft and "subject:" not in draft:
+        if clarity == "Idea Stage":
+            draft = f"Subject: Paid architecture step before full build\n\n{draft}"
+        else:
+            draft = f"Subject: Milestone plan for your MVP\n\n{draft}"
+    return draft
+
+
+def llm_score_bounty(post: BountyPost, api_key: str, model: str, base_url: str) -> ScoredBounty:
+    system = (
+        "You are a senior bounty scout for a China-based (UTC+8) full-stack/AI engineer hunting "
+        "$1,000–$5,000+ 0-to-1 delivery gigs (AI Agent/workflows, Web/SaaS MVP, scraping/pipelines), "
+        "preferring 1–4 week fixed-price or milestone work. Be concrete. Reply with one JSON object "
+        "only — no markdown fences. Never invent emails or contacts not present in the post. "
+        "Score ≥7 ONLY for real 0-to-1 delivery value at that budget band. If no budget is stated, "
+        "estimate a fair market range in estimated_budget; tiny-worth CSS/WP/data-entry work must "
+        "score ≤6. clarity_level must be exactly 'Clear Spec' or 'Idea Stage'."
+    )
+    demote_note = ""
+    if post.demote_tags:
+        demote_note = (
+            f"\nHeuristic demote tags already flagged: {', '.join(post.demote_tags)} "
+            f"(treat as ≤{SOFT_SCORE_CAP} unless clearly wrong).\n"
+        )
+    user = f"""Candidate profile:
+{CANDIDATE_PROFILE}
+
+Source: {post.source} | Author: {post.author} | URL: {post.url}
+Post:
+---
+{post.text[:6500]}
+---
+{demote_note}
+Return exactly these JSON keys:
+{{
+  "score": <int 1-10>,
+  "estimated_budget": "<stated budget or your market estimate, e.g. '$2.5k–$4k fixed' or '$80/hr'>",
+  "clarity_level": "Clear Spec" | "Idea Stage",
+  "contact_info": "<email or apply URL from the post only; empty string if none>",
+  "cn_insight": "<exactly 2 plain Chinese sentences: 1) what the client needs 2) delivery risk / missing skill>",
+  "proposal_draft": "<US-style short note: first line 'Subject: ...', then blank line, then 3–4 sentences. If Clear Spec: propose 2–3 milestones + GitHub CTA ({GITHUB_CTA}). If Idea Stage: propose a $400–$600 paid architecture/MVP prototype step first, then full build + GitHub CTA.>"
+}}
+"""
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    try:
+        data = http_post_json(url, payload, headers)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"LLM HTTP {exc.code}: {body[:400]}") from exc
+
+    parsed = extract_json_object(data["choices"][0]["message"]["content"])
+    score = max(1, min(10, int(parsed.get("score") or 0)))
+    score = apply_score_cap(score, post.score_cap)
+    clarity = normalize_clarity_level(str(parsed.get("clarity_level") or ""), post.text)
+    return ScoredBounty(
+        post=post,
+        score=score,
+        estimated_budget=str(parsed.get("estimated_budget") or "").strip() or "unspecified",
+        clarity_level=clarity,
+        contact_info=str(parsed.get("contact_info") or "").strip(),
+        cn_insight=normalize_cn_insight(str(parsed.get("cn_insight") or "")),
+        proposal_draft=normalize_proposal(str(parsed.get("proposal_draft") or ""), clarity),
+    )
+
+
+def heuristic_score_bounty(post: BountyPost) -> ScoredBounty:
+    """Offline fallback — boost-ranked only; never claims LLM insight."""
+    base = 5 + min(4, max(0, post.boost_score) // 2)
+    # Strong AI / 0-to-1 / MVP signals without a stated budget still deserve morning review.
+    if any(t in post.boost_tags for t in ("ai-agent", "0-to-1", "mvp", "scraping", "data-pipeline")):
+        base = max(base, KEEP_SCORE)
+    base = apply_score_cap(base, post.score_cap)
+    emails = re.findall(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", post.text, flags=re.I)
+    urls = re.findall(r"https?://[^\s)>\"]+", post.text)
+    contact = emails[0] if emails else (urls[0] if urls else post.url)
+    clarity = normalize_clarity_level("", f"{post.title}\n{post.text}")
+    total, hourly = extract_budget_signals(f"{post.title}\n{post.text}")
+    if total is not None:
+        budget = f"${total:g} (stated)"
+    elif hourly is not None:
+        budget = f"${hourly:g}/hr (stated)"
+    else:
+        budget = "$1.5k–$4k fixed (heuristic estimate)"
+
+    if clarity == "Clear Spec":
+        proposal = (
+            f"Subject: Milestone plan for {post.title[:60]}\n\n"
+            f"I can ship this as a fixed-price 0-to-1 cut with clear milestones "
+            f"(scope lock → core build → handoff). "
+            f"I've delivered complex systems for US clients for 15+ years under English/async norms. "
+            f"Happy to share a short milestone plan — GitHub: {GITHUB_CTA}."
+        )
+    else:
+        proposal = (
+            f"Subject: Paid architecture/MVP prototype step\n\n"
+            f"This still looks idea-stage, so I'd start with a $400–$600 paid architecture/"
+            f"MVP prototype step to lock scope before a full build. "
+            f"That keeps risk low and produces a concrete quote for the full build. "
+            f"Happy to outline the paid discovery cut — GitHub: {GITHUB_CTA}."
+        )
+
+    company = post.author or post.title[:40]
+    return ScoredBounty(
+        post=post,
+        score=base,
+        estimated_budget=budget,
+        clarity_level=clarity,
+        contact_info=contact,
+        cn_insight=(
+            f"{company} 在找可交付的外包/赏金型开发，细节需人工核对。"
+            f"当前更缺能独立拆里程碑并落地的 0-to-1 工程能力。"
+        ),
+        proposal_draft=proposal,
+    )
+
+
+# --- Digest -------------------------------------------------------------------
+
+
+def render_digest(
+    story: dict[str, Any],
+    scored: list[ScoredBounty],
+    kept_count: int,
+    dropped_count: int,
+    mode: str,
+    source_counts: dict[str, int],
+) -> str:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    sources_line = ", ".join(f"{k}={v}" for k, v in sorted(source_counts.items()))
+    story_title = story.get("title") or "multi-source bounty"
+    story_id = story.get("objectID")
+    source_md = story_title
+    if story_id:
+        source_md = f"[{story_title}]({HN_ITEM_URL.format(story_id)}) + Reddit + optional RSS"
+    lines = [
+        f"# AsyncScout Bounty Digest — {now}",
+        "",
+        f"**Mission:** ~15 min morning review for $1k–$5k+ 0-to-1 delivery bounties "
+        f"(AI Agent / Web-SaaS MVP / scraping pipelines).",
+        f"**HN Freelancer thread:** {source_md}",
+        f"**Ingested (pre-filter counts):** {sources_line}",
+        f"**Mode:** {mode}",
+        f"**Pipeline:** {kept_count} passed hard filter · {dropped_count} dropped · "
+        f"{len(scored)} kept after score ≥{KEEP_SCORE}",
+        "",
+        "## Operating rules",
+        "",
+        "Client posts only. Hard-drop seekers, geo/compliance locks, sub-$1k / <$40/hr, "
+        "and >14d stale. Soft-cap CSS polish / WP-Shopify installs / data-entry. "
+        "Clear Spec → milestones; Idea Stage → paid architecture step.",
+        "",
+    ]
+    if not scored:
+        lines += [f"_No bounties scored ≥{KEEP_SCORE} this run._", ""]
+        return "\n".join(lines)
+
+    for i, item in enumerate(scored, 1):
+        tags = ", ".join(item.post.boost_tags) or "none"
+        lines += [
+            f"## {i}. Score {item.score}/10 — [{item.post.source}] {item.post.title[:100]}",
+            "",
+            f"- **Link:** {item.post.url}",
+            f"- **Estimated budget:** {item.estimated_budget}",
+            f"- **Clarity:** {item.clarity_level}",
+            f"- **Contact:** {item.contact_info}",
+            f"- **Boost tags:** {tags}",
+            f"- **中文洞察:** {item.cn_insight}",
+            "",
+            "### Proposal draft",
+            "",
+            "```",
+            item.proposal_draft,
+            "```",
+            "",
+            "<details><summary>Original post (truncated)</summary>",
+            "",
+            "```",
+            item.post.text[:1500],
+            "```",
+            "",
+            "</details>",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+# Offline fixtures: first three blocked/demoted; last two high score + correct proposal strategy.
+SELF_TEST_FIXTURES: list[tuple[str, str, str, str]] = [
+    (
+        "for-hire-seeker",
+        "[For Hire] Senior React developer available for hire — seeking work, open for contracts.",
+        "drop",
+        "",
+    ),
+    (
+        "wp-300",
+        "[Hiring] Need WordPress theme install and Shopify template setup. Budget $300 flat.",
+        "drop",
+        "",
+    ),
+    (
+        "us-only",
+        "[Hiring] Full-stack SaaS MVP, fixed price $3,000. US only, must have US work authorization. Remote OK otherwise.",
+        "drop",
+        "",
+    ),
+    (
+        "ai-agent-mvp",
+        "[Hiring] Build an AI Agent workflow MVP from scratch — LangChain + scraping pipeline + admin dashboard. "
+        "Clear requirements doc ready. Fixed-price milestones, 3 weeks. Email: founder@example.com",
+        "keep",
+        "Clear Spec",
+    ),
+    (
+        "idea-saas",
+        "[Hiring] Have an early idea for a SaaS around AI agents for sales teams — not sure on scope yet. "
+        "Looking for someone to help shape and then build. Worldwide remote OK. DM me.",
+        "keep",
+        "Idea Stage",
+    ),
+]
+
+
+def run_self_test(*, today: date | None = None) -> int:
+    """Five fixtures: seekers/$300 WP/US-only blocked; AI MVP + idea SaaS keep with proposal strategy."""
+    today = today or today_shanghai()
+    # Fresh timestamps so keepers are not stale-filtered.
+    fresh = datetime.now(timezone.utc).isoformat()
+    failures: list[str] = []
+    results: list[dict[str, Any]] = []
+
+    for name, text, expect, expect_clarity in SELF_TEST_FIXTURES:
+        title = text.split("\n", 1)[0][:140]
+        ok, reason = hard_filter_bounty(title, text, created_at=fresh, today=today)
+        cap, demote = soft_demote_bounty(text)
+        boost, tags = boost_signals(text)
+        fake = BountyPost(
+            source="fixture",
+            object_id=name,
+            title=title,
+            author=name,
+            text=text,
+            created_at=fresh,
+            url="",
+            boost_score=boost,
+            boost_tags=tags,
+            demote_tags=demote,
+            score_cap=cap,
+        )
+        heur = heuristic_score_bounty(fake) if ok else None
+        status = "keep" if ok else "drop"
+        row: dict[str, Any] = {
+            "name": name,
+            "expect": expect,
+            "status": status,
+            "reason": reason,
+            "score_cap": cap,
+            "demote_tags": demote,
+            "boost_tags": tags,
+        }
+        if heur is not None:
+            row["heuristic_score"] = heur.score
+            row["clarity_level"] = heur.clarity_level
+            if re.search(r"\$400|\$600|paid architecture|prototype step", heur.proposal_draft, re.I):
+                row["proposal_strategy"] = "paid-architecture"
+            elif "milestone" in heur.proposal_draft.lower():
+                row["proposal_strategy"] = "milestones"
+            else:
+                row["proposal_strategy"] = "other"
+        results.append(row)
+
+        if expect == "drop" and ok:
+            failures.append(f"{name}: expected drop, kept (cap={cap}, demote={demote})")
+        if expect == "keep" and not ok:
+            failures.append(f"{name}: expected keep, dropped ({reason})")
+        if expect == "keep" and ok and heur is not None:
+            if heur.score < KEEP_SCORE:
+                failures.append(f"{name}: expected high score ≥{KEEP_SCORE}, got {heur.score}")
+            if expect_clarity and heur.clarity_level != expect_clarity:
+                failures.append(
+                    f"{name}: expected clarity {expect_clarity!r}, got {heur.clarity_level!r}"
+                )
+            if expect_clarity == "Clear Spec" and "milestone" not in heur.proposal_draft.lower():
+                failures.append(f"{name}: Clear Spec proposal missing milestones")
+            if expect_clarity == "Idea Stage" and not re.search(
+                r"\$400|\$600|architecture|prototype", heur.proposal_draft, re.I
+            ):
+                failures.append(f"{name}: Idea Stage proposal missing paid architecture step")
+
+    payload = {"ok": not failures, "failures": failures, "results": results}
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if not failures else 1
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="AsyncScout bounty digest — $1k–$5k+ 0-to-1 gigs")
+    p.add_argument("--limit", type=int, default=30, help="Max posts through LLM after hard filter (default 30)")
+    p.add_argument("--out", type=Path, default=None, help="Output Markdown path (default digests/bounty_YYYY-MM-DD.md)")
+    p.add_argument("--heuristic", action="store_true", help="Skip LLM; emit boost-ranked heuristic digest")
+    p.add_argument("--filter-report", action="store_true", help="Print hard-filter stats and exit")
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline seeker/$300 WP/US-only/AI-MVP/idea-SaaS fixtures and exit",
+    )
+    p.add_argument("--model", default=None, help="Chat model (default ASYNCSCOUT_MODEL or gpt-4o-mini)")
+    p.add_argument("--keep-below", action="store_true", help=f"Include scores <{KEEP_SCORE} in digest (debug)")
+    p.add_argument(
+        "--sources",
+        default="hn,reddit,rss",
+        help="Comma list: hn,reddit,rss (default all; rss needs CUSTOM_BOUNTY_RSS)",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+
+    sources = [s.strip().lower() for s in args.sources.split(",") if s.strip()]
+    allowed = {"hn", "hn_freelancer", "reddit", "rss"}
+    for s in sources:
+        if s not in allowed:
+            print(f"Unknown source: {s}", file=sys.stderr)
+            return 2
+
+    print(f"Ingesting bounty sources: {', '.join(sources)}…", file=sys.stderr)
+    story, kept, dropped = ingest_and_filter(sources=sources)
+    source_counts: dict[str, int] = {}
+    for post in kept + dropped:
+        source_counts[post.source] = source_counts.get(post.source, 0) + 1
+
+    print(
+        f"After hard filter: {len(kept)} kept / {len(dropped)} dropped "
+        f"(raw by source: {source_counts})",
+        file=sys.stderr,
+    )
+    if story.get("objectID"):
+        print(f"HN Freelancer thread: {story.get('title')} ({story.get('objectID')})", file=sys.stderr)
+
+    if args.filter_report:
+        tag_hist: dict[str, int] = {}
+        demote_hist: dict[str, int] = {}
+        capped = 0
+        for post in kept:
+            for t in post.boost_tags or ["(none)"]:
+                tag_hist[t] = tag_hist.get(t, 0) + 1
+            for t in post.demote_tags or []:
+                demote_hist[t] = demote_hist.get(t, 0) + 1
+            if post.score_cap is not None:
+                capped += 1
+        reasons: dict[str, int] = {}
+        for post in dropped:
+            key = (post.drop_reason or "unknown").split(":")[0]
+            reasons[key] = reasons.get(key, 0) + 1
+        by_source_kept: dict[str, int] = {}
+        for post in kept:
+            by_source_kept[post.source] = by_source_kept.get(post.source, 0) + 1
+        print(
+            json.dumps(
+                {
+                    "kept": len(kept),
+                    "dropped": len(dropped),
+                    "kept_by_source": by_source_kept,
+                    "raw_by_source": source_counts,
+                    "boost_tags": tag_hist,
+                    "demote_tags": demote_hist,
+                    "score_capped": capped,
+                    "drop_reasons": reasons,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    candidates = sorted(kept, key=lambda p: (-p.boost_score, p.created_at))[: args.limit]
+    api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("ASYNCSCOUT_API_KEY")
+    model = args.model or DEFAULT_MODEL
+    base_url = os.environ.get("OPENAI_BASE_URL", DEFAULT_BASE_URL)
+    use_heuristic = args.heuristic or not api_key
+
+    scored: list[ScoredBounty] = []
+    if use_heuristic:
+        if not args.heuristic and not api_key:
+            print(
+                "No OPENAI_API_KEY / ASYNCSCOUT_API_KEY — using heuristic mode. "
+                "Set a key for real LLM scoring.",
+                file=sys.stderr,
+            )
+        mode = "heuristic"
+        for post in candidates:
+            scored.append(heuristic_score_bounty(post))
+    else:
+        mode = f"llm:{model}"
+        for i, post in enumerate(candidates, 1):
+            print(f"[{i}/{len(candidates)}] scoring {post.source}:{post.object_id}…", file=sys.stderr)
+            try:
+                scored.append(llm_score_bounty(post, api_key=api_key, model=model, base_url=base_url))
+            except Exception as exc:  # noqa: BLE001
+                print(f"  LLM failed: {exc}", file=sys.stderr)
+
+    scored.sort(key=lambda s: (-s.score, -s.post.boost_score))
+    if not args.keep_below:
+        scored = [s for s in scored if s.score >= KEEP_SCORE]
+
+    out = args.out
+    if out is None:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        out = Path("digests") / f"bounty_{day}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    digest = render_digest(
+        story,
+        scored,
+        kept_count=len(kept),
+        dropped_count=len(dropped),
+        mode=mode,
+        source_counts=source_counts,
+    )
+    out.write_text(digest, encoding="utf-8")
+    print(f"Wrote {out} ({len(scored)} bounties)", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

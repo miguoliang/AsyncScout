@@ -63,14 +63,36 @@ LLM score ≥7 still requires async friendliness + CN/Worldwide viability + ongo
 
 **Not in Step 1:** `seen_jobs.json` dedupe, GitHub Actions 08:00 CST, Feishu/Telegram push.
 
+## Bounty digest (`bounty_scout.py`)
+
+Parallel morning path for **$1k–$5k+ 0-to-1 delivery gigs** (AI Agent/workflows, Web/SaaS MVP, scraping/pipelines) — prefer 1–4 week fixed-price or milestone.
+
+| Stage | Behavior |
+|-------|----------|
+| Ingest | HN Freelancer (Algolia client posts) + Reddit `r/forhire` / `r/freelance_forhire` / `r/SideProject` `.json` + optional `CUSTOM_BOUNTY_RSS` |
+| Filter | Drop seekers / US·UK·EU-only / on-site / W2·SSN / equity-only / sub-$1k or <$40/hr / >14d stale; soft-cap CSS polish · WP/Shopify installs · data-entry |
+| LLM | `score`, `estimated_budget`, `clarity_level`, `contact_info`, `cn_insight`, `proposal_draft` |
+| Keep | Score **≥ 7** |
+| Output | `digests/bounty_YYYY-MM-DD.md` |
+
+```bash
+python3 bounty_scout.py --self-test
+python3 bounty_scout.py --filter-report
+python3 bounty_scout.py
+python3 bounty_scout.py --heuristic --sources hn,reddit
+```
+
+Same `OPENAI_*` / `ASYNCSCOUT_*` env vars as `scout.py`. Optional: `CUSTOM_BOUNTY_RSS`.
+
 ## File layout
 
 ```
 AsyncScout/
-├── scout.py           # entire Step 1 pipeline (stdlib)
+├── scout.py           # remote USD Step 1 pipeline (stdlib)
+├── bounty_scout.py    # freelance/bounty digest (stdlib)
 ├── requirements.txt   # no runtime deps
-├── .env.example       # LLM + optional GitHub CTA
-├── digests/           # digest_YYYY-MM-DD.md outputs
+├── .env.example       # LLM + optional GitHub CTA + RSS
+├── digests/           # digest_*.md / bounty_*.md outputs
 ├── LICENSE            # MIT
 └── README.md
 ```
@@ -89,7 +111,8 @@ AsyncScout/
 | `ASYNCSCOUT_API_KEY` | alt | Same role as `OPENAI_API_KEY` |
 | `OPENAI_BASE_URL` | no | Default `https://api.openai.com/v1` |
 | `ASYNCSCOUT_MODEL` | no | Default `gpt-4o-mini` |
-| `ASYNCSCOUT_GITHUB` | no | GitHub URL used in cold-email CTA (default `https://github.com/miguoliang`) |
+| `ASYNCSCOUT_GITHUB` | no | GitHub URL used in cold-email / proposal CTA (default `https://github.com/miguoliang`) |
+| `CUSTOM_BOUNTY_RSS` | no | Optional RSS/Atom URL for `bounty_scout.py` |
 
 ```bash
 cp .env.example .env
