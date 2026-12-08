@@ -27,7 +27,7 @@ This is not a “spray the ATS” job board scraper. It compresses first-hand re
 2. **Blacklist before intelligence** — drop US/EU/UK/Canada-only, clearance, hard EST all-day / forced overlap in code; never spend LLM tokens on them.
 3. **Weight what fits** — Async-first, Worldwide, Part-time, Contract, Fractional, 0-to-1 delivery, AI/LLM integration.
 4. **Cold outreach over ATS** — structured contact path + US-style short email with GitHub CTA.
-5. **Zero bloat** — one Python file for Step 1. Dedupe, GitHub Actions, and push notifications are Step 2.
+5. **Zero bloat** — one Python file for Step 1. Dedupe and push notifications are Step 2. Morning digests stay **local-only** (no GitHub Actions).
 
 ### Hard filters after Dec 2026 calibration
 
@@ -63,15 +63,16 @@ LLM score ≥7 still requires async friendliness + CN/Worldwide viability + ongo
 
 **Not in Step 1:** `seen_jobs.json` dedupe, Feishu/Telegram push.
 
-### Morning GitHub Action
+### Morning runs (local only)
 
-`.github/workflows/morning-digests.yml` runs daily at **08:00 Asia/Shanghai** (`cron: 0 0 * * *` UTC) and on `workflow_dispatch`:
+Run both digests on your machine each morning — **no GitHub Actions** cron or workflow for scout/bounty:
 
-1. `python3 scout.py` → `digests/digest_YYYY-MM-DD.md`
-2. `python3 bounty_scout.py` → `digests/bounty_YYYY-MM-DD.md`
-3. Commits and pushes any new/changed files under `digests/`
+```bash
+python3 scout.py          # → digests/digest_YYYY-MM-DD.md
+python3 bounty_scout.py   # → digests/bounty_YYYY-MM-DD.md
+```
 
-Repo secrets (optional unless you want LLM scoring): `OPENAI_API_KEY` or `ASYNCSCOUT_API_KEY`, plus optional `OPENAI_BASE_URL`, `ASYNCSCOUT_MODEL`, `ASYNCSCOUT_GITHUB`, `CUSTOM_BOUNTY_RSS`. Without an API key both scripts fall back to heuristic mode so the commit still lands.
+Use a local scheduler (cron, launchd, Task Scheduler) if you want them at a fixed time (e.g. 08:00 Asia/Shanghai). Do not re-add Actions that auto-run these scripts.
 
 ## Bounty digest (`bounty_scout.py`)
 
@@ -102,10 +103,9 @@ Same `OPENAI_*` / `ASYNCSCOUT_*` env vars as `scout.py`. Optional: `CUSTOM_BOUNT
 AsyncScout/
 ├── scout.py           # remote USD Step 1 pipeline (stdlib)
 ├── bounty_scout.py    # freelance/bounty digest (stdlib)
-├── .github/workflows/ # morning digests cron (08:00 Asia/Shanghai)
 ├── requirements.txt   # no runtime deps
 ├── .env.example       # LLM + optional GitHub CTA + RSS
-├── digests/           # digest_*.md / bounty_*.md outputs
+├── digests/           # digest_*.md / bounty_*.md outputs (local morning runs)
 ├── LICENSE            # MIT
 └── README.md
 ```
@@ -133,6 +133,8 @@ cp .env.example .env
 ```
 
 ## Run locally
+
+Morning digests are **local only** — there is no GitHub Actions workflow for `scout.py` / `bounty_scout.py`.
 
 ```bash
 # Hard-filter stats only (no LLM)
