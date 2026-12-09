@@ -72,7 +72,7 @@ python3 scout.py          # → digests/digest_YYYY-MM-DD.md
 python3 bounty_scout.py   # → digests/bounty_YYYY-MM-DD.md
 ```
 
-Use a local scheduler (cron, launchd, Task Scheduler) if you want them at a fixed time (e.g. 08:00 Asia/Shanghai). Do not re-add Actions that auto-run these scripts.
+Use a local scheduler (cron, launchd, Task Scheduler) if you want them at a fixed time (e.g. 08:00 / 13:30 Asia/Shanghai). A tracked helper lives at `scripts/run-digests.sh` (install copy under `~/Library/Application Support/AsyncScout/` for LaunchAgents); on finish it posts a macOS Notification Center alert via `osascript`. Do not re-add Actions that auto-run these scripts.
 
 ## Bounty digest (`bounty_scout.py`)
 
@@ -103,6 +103,7 @@ Same `OPENAI_*` / `ASYNCSCOUT_*` env vars as `scout.py`. Optional: `CUSTOM_BOUNT
 AsyncScout/
 ├── scout.py           # remote USD Step 1 pipeline (stdlib)
 ├── bounty_scout.py    # freelance/bounty digest (stdlib)
+├── scripts/           # local launchd helper (run-digests.sh → Notification Center)
 ├── requirements.txt   # no runtime deps
 ├── .env.example       # LLM + optional GitHub CTA + RSS
 ├── digests/           # digest_*.md / bounty_*.md outputs (local morning runs)
