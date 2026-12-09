@@ -72,7 +72,25 @@ python3 scout.py          # → digests/digest_YYYY-MM-DD.md
 python3 bounty_scout.py   # → digests/bounty_YYYY-MM-DD.md
 ```
 
-Use a local scheduler (cron, launchd, Task Scheduler) if you want them at a fixed time (e.g. 08:00 / 13:30 Asia/Shanghai). A tracked helper lives at `scripts/run-digests.sh` (install copy under `~/Library/Application Support/AsyncScout/` for LaunchAgents); on finish it posts a macOS Notification Center alert via `osascript`. Do not re-add Actions that auto-run these scripts.
+Use a local scheduler (cron, launchd, Task Scheduler) if you want them at a fixed time (e.g. 08:00 / 13:30 Asia/Shanghai). A tracked helper lives at `scripts/run-digests.sh` (install copy under `~/Library/Application Support/AsyncScout/` for LaunchAgents); on finish it writes `~/Library/Application Support/AsyncScout/status.json` for the desktop panel (primary) and optionally posts a Notification Center alert via `osascript` (set `ASYNCSCOUT_NOTIFY=0` to skip). Do not re-add Actions that auto-run these scripts.
+
+### Desktop status panel (macOS)
+
+Always-on-top floating panel (SwiftUI + AppKit `NSPanel`) that reads `status.json` every ~2s — title **AsyncScout**, last slot + Asia/Shanghai time, OK/FAILED, opportunity + bounty counts, digests hint. Double-click or **Open digests** reveals today’s files in Finder. Menu bar **AS** restores the panel after Hide.
+
+```bash
+# build + install LaunchAgent (RunAtLoad; restarts after crash, not after Quit)
+chmod +x macos/AsyncScoutWidget/install.sh
+./macos/AsyncScoutWidget/install.sh
+
+# unload / quit persistence
+launchctl bootout "gui/$(id -u)/com.miguoliang.asyncscout.widget"
+
+# reload after rebuild
+./macos/AsyncScoutWidget/install.sh
+```
+
+Live install paths: `~/Library/Application Support/AsyncScout/AsyncScoutWidget.app`, `status.json`, LaunchAgent `~/Library/LaunchAgents/com.miguoliang.asyncscout.widget.plist`. Separate from morning/afternoon digest agents.
 
 ## Bounty digest (`bounty_scout.py`)
 
@@ -103,7 +121,8 @@ Same `OPENAI_*` / `ASYNCSCOUT_*` env vars as `scout.py`. Optional: `CUSTOM_BOUNT
 AsyncScout/
 ├── scout.py           # remote USD Step 1 pipeline (stdlib)
 ├── bounty_scout.py    # freelance/bounty digest (stdlib)
-├── scripts/           # local launchd helper (run-digests.sh → Notification Center)
+├── scripts/           # local launchd helper (run-digests.sh → status.json + optional NC)
+├── macos/AsyncScoutWidget/  # floating desktop panel (Swift sources + install.sh)
 ├── requirements.txt   # no runtime deps
 ├── .env.example       # LLM + optional GitHub CTA + RSS
 ├── digests/           # digest_*.md / bounty_*.md outputs (local morning runs)

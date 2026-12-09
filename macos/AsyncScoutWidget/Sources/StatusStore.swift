@@ -1,0 +1,93 @@
+import AppKit
+import Combine
+import Foundation
+
+final class StatusStore: ObservableObject {
+    @Published private(set) var status: DigestStatus = .empty
+    @Published private(set) var flashing = false
+
+    let statusURL: URL
+    private var timer: Timer?
+    private var lastFingerprint: String = ""
+    private var flashWorkItem: DispatchWorkItem?
+    private weak var panel: NSPanel?
+
+    init(statusURL: URL? = nil) {
+        if let statusURL {
+            self.statusURL = statusURL
+        } else {
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            self.statusURL = support.appendingPathComponent("AsyncScout/status.json")
+        }
+    }
+
+    func attach(panel: NSPanel) {
+        self.panel = panel
+    }
+
+    func start() {
+        reload(forceFlash: false)
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.reload(forceFlash: false)
+        }
+        if let timer {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        flashWorkItem?.cancel()
+    }
+
+    func reload(forceFlash: Bool) {
+        guard let next = DigestStatus.load(from: statusURL) else { return }
+        let fingerprint = "\(next.slot)|\(next.finishedAt)|\(next.ok)|\(next.opportunities)|\(next.bounties)|\(next.day)"
+        let changed = fingerprint != lastFingerprint
+        status = next
+        if (changed && !lastFingerprint.isEmpty) || forceFlash {
+            pulseFlash()
+        }
+        lastFingerprint = fingerprint
+    }
+
+    func openDigests() {
+        let fm = FileManager.default
+        var url = URL(fileURLWithPath: status.digestsDir, isDirectory: true)
+        if !fm.fileExists(atPath: url.path) {
+            url = URL(fileURLWithPath: NSString(string: "~/Repositories/AsyncScout/digests").expandingTildeInPath, isDirectory: true)
+        }
+
+        let digest = url.appendingPathComponent("digest_\(status.day).md")
+        let bounty = url.appendingPathComponent("bounty_\(status.day).md")
+        var toReveal: [URL] = []
+        if fm.fileExists(atPath: digest.path) { toReveal.append(digest) }
+        if fm.fileExists(atPath: bounty.path) { toReveal.append(bounty) }
+
+        if !toReveal.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(toReveal)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func hidePanel() {
+        panel?.orderOut(nil)
+    }
+
+    func showPanel() {
+        panel?.orderFrontRegardless()
+    }
+
+    private func pulseFlash() {
+        flashWorkItem?.cancel()
+        flashing = true
+        let item = DispatchWorkItem { [weak self] in
+            self?.flashing = false
+        }
+        flashWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: item)
+    }
+}
