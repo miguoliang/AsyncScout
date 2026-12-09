@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         panel.isFloatingPanel = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
@@ -81,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
 
-        let hosting = NSHostingView(rootView: PanelContentView(model: store))
+        let hosting = PanelHostingView(store: store)
         hosting.frame = NSRect(x: 0, y: 0, width: 220, height: 56)
         panel.contentView = hosting
         let fitted = hosting.fittingSize

@@ -57,9 +57,7 @@ struct PanelContentView: View {
                 .shadow(color: .black.opacity(loud ? 0.4 : 0.22), radius: loud ? 10 : 5, x: 0, y: 3)
         )
         .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onTapGesture {
-            model.openDigests()
-        }
+        // Click / drag handled by PanelHostingView (SwiftUI tap would block dragging).
         .animation(.easeInOut(duration: 0.18), value: model.flashing)
         .animation(.easeInOut(duration: 0.18), value: model.status)
         .animation(.easeInOut(duration: 0.18), value: loud)
