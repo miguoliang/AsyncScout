@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.miguoliang.asyncscout.widget</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/frankmi/Library/Application Support/AsyncScout/AsyncScoutWidget.app/Contents/MacOS/AsyncScoutWidget</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>WorkingDirectory</key>
+  <string>/Users/frankmi/Library/Application Support/AsyncScout</string>
+  <key>StandardOutPath</key>
+  <string>/Users/frankmi/Library/Logs/AsyncScout/widget.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/frankmi/Library/Logs/AsyncScout/widget.stderr.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TZ</key>
+    <string>Asia/Shanghai</string>
+  </dict>
+</dict>
+</plist>
