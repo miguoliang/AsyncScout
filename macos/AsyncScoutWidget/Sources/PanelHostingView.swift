@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Owns mouse drag so the borderless panel moves; a click (no drag) opens digests.
-/// SwiftUI `onTapGesture` would swallow events and break `isMovableByWindowBackground`.
+/// Owns mouse drag so the borderless panel moves.
+/// Click left/body → open digests; click trailing Run zone → run digests.
 final class PanelHostingView: NSHostingView<PanelContentView> {
     private weak var store: StatusStore?
     private var didDrag = false
@@ -30,7 +30,6 @@ final class PanelHostingView: NSHostingView<PanelContentView> {
     override func mouseDown(with event: NSEvent) {
         didDrag = false
         downScreen = event.window?.convertPoint(toScreen: event.locationInWindow)
-        // Do not forward to SwiftUI — keep ownership for drag vs click.
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -54,7 +53,11 @@ final class PanelHostingView: NSHostingView<PanelContentView> {
             didDrag = false
             downScreen = nil
         }
-        if !didDrag {
+        guard !didDrag else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        if local.x >= bounds.width - PanelContentView.runZoneWidth {
+            store?.runDigestsNow()
+        } else {
             store?.openDigests()
         }
     }

@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Show Panel", action: #selector(showPanel), keyEquivalent: "s"))
         menu.addItem(NSMenuItem(title: "Hide Panel", action: #selector(hidePanelMenu), keyEquivalent: "h"))
         menu.addItem(NSMenuItem(title: "Open Digests", action: #selector(openDigests), keyEquivalent: "o"))
+        menu.addItem(NSMenuItem(title: "Run Digests Now", action: #selector(runDigests), keyEquivalent: "r"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit AsyncScout Widget", action: #selector(quit), keyEquivalent: "q"))
         item.menu = menu
@@ -58,13 +59,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.openDigests()
     }
 
+    @objc private func runDigests() {
+        store.runDigestsNow()
+    }
+
     @objc private func quit() {
         NSApp.terminate(nil)
     }
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 220, height: 56),
+            contentRect: NSRect(x: 0, y: 0, width: 248, height: 56),
             styleMask: [.borderless, .nonactivatingPanel, .utilityWindow, .hudWindow],
             backing: .buffered,
             defer: false
@@ -82,11 +87,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.titlebarAppearsTransparent = true
 
         let hosting = PanelHostingView(store: store)
-        hosting.frame = NSRect(x: 0, y: 0, width: 220, height: 56)
+        hosting.frame = NSRect(x: 0, y: 0, width: 248, height: 56)
         panel.contentView = hosting
         let fitted = hosting.fittingSize
         if fitted.width > 0, fitted.height > 0 {
-            panel.setContentSize(NSSize(width: 220, height: max(52, fitted.height)))
+            panel.setContentSize(NSSize(width: 248, height: max(52, fitted.height)))
         }
         return panel
     }

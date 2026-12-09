@@ -5,20 +5,30 @@ import Foundation
 final class StatusStore: ObservableObject {
     @Published private(set) var status: DigestStatus = .empty
     @Published private(set) var flashing = false
+    @Published private(set) var isRunning = false
+    @Published private(set) var runError: String?
 
     let statusURL: URL
+    let supportDir: URL
     private var timer: Timer?
     private var lastFingerprint: String = ""
     private var flashWorkItem: DispatchWorkItem?
     private weak var panel: NSPanel?
+    private var digestProcess: Process?
 
     init(statusURL: URL? = nil) {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AsyncScout", isDirectory: true)
+        self.supportDir = support
         if let statusURL {
             self.statusURL = statusURL
         } else {
-            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            self.statusURL = support.appendingPathComponent("AsyncScout/status.json")
+            self.statusURL = support.appendingPathComponent("status.json")
         }
+    }
+
+    var runScriptURL: URL {
+        supportDir.appendingPathComponent("run-digests.sh")
     }
 
     func attach(panel: NSPanel) {
@@ -59,7 +69,7 @@ final class StatusStore: ObservableObject {
         hosting.layoutSubtreeIfNeeded()
         let fitted = hosting.fittingSize
         guard fitted.width > 0, fitted.height > 0 else { return }
-        let size = NSSize(width: 220, height: max(52, fitted.height))
+        let size = NSSize(width: max(248, fitted.width), height: max(52, fitted.height))
         if panel.frame.size != size {
             var frame = panel.frame
             let top = frame.origin.y + frame.size.height
@@ -86,6 +96,63 @@ final class StatusStore: ObservableObject {
             NSWorkspace.shared.activateFileViewerSelecting(toReveal)
         } else {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Manual trigger: run Application Support `run-digests.sh` in the background.
+    func runDigestsNow() {
+        if isRunning { return }
+        let script = runScriptURL
+        guard FileManager.default.isExecutableFile(atPath: script.path)
+                || FileManager.default.fileExists(atPath: script.path) else {
+            runError = "missing run-digests.sh"
+            return
+        }
+
+        let logs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/AsyncScout", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let outPath = logs.appendingPathComponent("manual.stdout.log").path
+        let errPath = logs.appendingPathComponent("manual.stderr.log").path
+        FileManager.default.createFile(atPath: outPath, contents: nil)
+        FileManager.default.createFile(atPath: errPath, contents: nil)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = [script.path]
+        var env = ProcessInfo.processInfo.environment
+        env["TZ"] = "Asia/Shanghai"
+        env["ASYNCSCOUT_SLOT"] = "manual"
+        env["ASYNCSCOUT_SUPPORT_DIR"] = supportDir.path
+        process.environment = env
+        process.currentDirectoryURL = supportDir
+        process.standardOutput = FileHandle(forWritingAtPath: outPath)
+        process.standardError = FileHandle(forWritingAtPath: errPath)
+
+        process.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.digestProcess = nil
+                self.isRunning = false
+                if proc.terminationStatus != 0 {
+                    self.runError = "exit \(proc.terminationStatus)"
+                } else {
+                    self.runError = nil
+                }
+                self.reload(forceFlash: true)
+            }
+        }
+
+        do {
+            runError = nil
+            isRunning = true
+            digestProcess = process
+            try process.run()
+            pulseFlash()
+        } catch {
+            isRunning = false
+            digestProcess = nil
+            runError = error.localizedDescription
         }
     }
 
