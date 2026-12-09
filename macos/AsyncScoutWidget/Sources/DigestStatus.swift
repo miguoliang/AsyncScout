@@ -11,6 +11,16 @@ struct DigestStatus: Equatable, Sendable {
     var digestsDir: String
     var hint: String
 
+    var opportunityCount: Int { Self.parseCount(opportunities) }
+    var bountyCount: Int { Self.parseCount(bounties) }
+
+    /// Loud when the run failed or either digest kept anything worth opening.
+    var isLoud: Bool { !ok || opportunityCount > 0 || bountyCount > 0 }
+
+    private static func parseCount(_ raw: String) -> Int {
+        Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
     static let empty = DigestStatus(
         slot: "—",
         ok: true,

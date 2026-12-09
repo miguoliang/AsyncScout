@@ -64,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 280, height: 168),
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: 56),
             styleMask: [.borderless, .nonactivatingPanel, .utilityWindow, .hudWindow],
             backing: .buffered,
             defer: false
@@ -82,11 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.titlebarAppearsTransparent = true
 
         let hosting = NSHostingView(rootView: PanelContentView(model: store))
-        hosting.frame = NSRect(x: 0, y: 0, width: 280, height: 168)
+        hosting.frame = NSRect(x: 0, y: 0, width: 220, height: 56)
         panel.contentView = hosting
         let fitted = hosting.fittingSize
         if fitted.width > 0, fitted.height > 0 {
-            panel.setContentSize(NSSize(width: 280, height: max(168, fitted.height)))
+            panel.setContentSize(NSSize(width: 220, height: max(52, fitted.height)))
         }
         return panel
     }

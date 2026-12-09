@@ -51,6 +51,22 @@ final class StatusStore: ObservableObject {
             pulseFlash()
         }
         lastFingerprint = fingerprint
+        resizePanelToFit()
+    }
+
+    private func resizePanelToFit() {
+        guard let panel, let hosting = panel.contentView else { return }
+        hosting.layoutSubtreeIfNeeded()
+        let fitted = hosting.fittingSize
+        guard fitted.width > 0, fitted.height > 0 else { return }
+        let size = NSSize(width: 220, height: max(52, fitted.height))
+        if panel.frame.size != size {
+            var frame = panel.frame
+            let top = frame.origin.y + frame.size.height
+            frame.size = size
+            frame.origin.y = top - size.height
+            panel.setFrame(frame, display: true)
+        }
     }
 
     func openDigests() {

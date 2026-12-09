@@ -76,7 +76,7 @@ Use a local scheduler (cron, launchd, Task Scheduler) if you want them at a fixe
 
 ### Desktop status panel (macOS)
 
-Always-on-top floating panel (SwiftUI + AppKit `NSPanel`) that reads `status.json` every ~2s — title **AsyncScout**, last slot + Asia/Shanghai time, OK/FAILED, opportunity + bounty counts, digests hint. Double-click or **Open digests** reveals today’s files in Finder. Menu bar **AS** restores the panel after Hide.
+Always-on-top floating panel (SwiftUI + AppKit `NSPanel`) that reads `status.json` every ~2s. Glance-first: quiet strip when 0/0 OK (dot + two large counts); loud when counts > 0 or **FAILED** (brighter border, bigger digits, flash on update). Click the panel to reveal today’s digests in Finder. Menu bar **AS** → Show/Hide/Open/Quit (no chrome on the face).
 
 ```bash
 # build + install LaunchAgent (RunAtLoad; restarts after crash, not after Quit)
