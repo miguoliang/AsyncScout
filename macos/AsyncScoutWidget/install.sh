@@ -75,6 +75,7 @@ sleep 1
 launchctl print "gui/$UID_NUM/$LABEL" 2>/dev/null | head -40 || true
 echo
 echo "Panel should be visible (top-right). Menu bar shows AS."
+echo "Click the panel to open today's digests as a web page."
 echo "Hide: panel Hide button (restore via AS menu → Show Panel)"
 echo "Quit: panel Quit (stays unloaded until next login / kickstart)"
 echo "Unload now: launchctl bootout gui/$UID_NUM/$LABEL"

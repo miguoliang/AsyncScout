@@ -81,21 +81,60 @@ final class StatusStore: ObservableObject {
 
     func openDigests() {
         let fm = FileManager.default
-        var url = URL(fileURLWithPath: status.digestsDir, isDirectory: true)
-        if !fm.fileExists(atPath: url.path) {
-            url = URL(fileURLWithPath: NSString(string: "~/Repositories/AsyncScout/digests").expandingTildeInPath, isDirectory: true)
+        var digests = URL(fileURLWithPath: status.digestsDir, isDirectory: true)
+        if !fm.fileExists(atPath: digests.path) {
+            digests = URL(fileURLWithPath: NSString(string: "~/Repositories/AsyncScout/digests").expandingTildeInPath, isDirectory: true)
         }
 
-        let digest = url.appendingPathComponent("digest_\(status.day).md")
-        let bounty = url.appendingPathComponent("bounty_\(status.day).md")
-        var toReveal: [URL] = []
-        if fm.fileExists(atPath: digest.path) { toReveal.append(digest) }
-        if fm.fileExists(atPath: bounty.path) { toReveal.append(bounty) }
-
-        if !toReveal.isEmpty {
-            NSWorkspace.shared.activateFileViewerSelecting(toReveal)
+        let day = status.day.isEmpty ? Self.today() : status.day
+        let page = supportDir.appendingPathComponent("digest-view.html")
+        let script = supportDir.appendingPathComponent("render-digest.py")
+        if fm.fileExists(atPath: script.path) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [script.path, digests.path, day, page.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            var rendered = false
+            do {
+                try process.run()
+                process.waitUntilExit()
+                rendered = process.terminationStatus == 0 && fm.fileExists(atPath: page.path)
+            } catch {
+                rendered = false
+            }
+            if !rendered {
+                writeFallbackPage(page, day: day)
+            }
         } else {
-            NSWorkspace.shared.open(url)
+            writeFallbackPage(page, day: day)
+        }
+        openInBrowser(page)
+    }
+
+    private static func today() -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
+    }
+
+    private func writeFallbackPage(_ page: URL, day: String) {
+        let text = """
+        <!DOCTYPE html>
+        <html lang="zh-CN"><head><meta charset="utf-8"><title>AsyncScout \(day)</title></head>
+        <body><p>摘要页面没有生成成功。请重新安装桌面面板后再点一次。</p></body></html>
+        """
+        try? text.write(to: page, atomically: true, encoding: .utf8)
+    }
+
+    private func openInBrowser(_ page: URL) {
+        let browser = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://www.apple.com")!)
+        if let browser {
+            NSWorkspace.shared.open([page], withApplicationAt: browser, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(page)
         }
     }
 

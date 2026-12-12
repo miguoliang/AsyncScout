@@ -27,6 +27,8 @@ fi
 
 # Minimal agent app (no Dock icon) so LaunchAgent can keep a GUI session.
 cp "$BIN_DIR/AsyncScoutWidget" "$MACOS_DIR/AsyncScoutWidget"
+cp "$ROOT/render-digest.py" "$OUT_DIR/render-digest.py"
+cp "$ROOT/render-digest.py" "$RES_DIR/render-digest.py"
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
