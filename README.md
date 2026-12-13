@@ -27,7 +27,7 @@ This is not a “spray the ATS” job board scraper. It compresses first-hand re
 2. **Blacklist before intelligence** — drop US/EU/UK/Canada-only, clearance, hard EST all-day / forced overlap in code; never spend LLM tokens on them.
 3. **Weight what fits** — Async-first, Worldwide, Part-time, Contract, Fractional, 0-to-1 delivery, AI/LLM integration.
 4. **Cold outreach over ATS** — structured contact path + US-style short email with GitHub CTA.
-5. **Zero bloat** — one Python file for Step 1. Dedupe and push notifications are Step 2. Morning digests stay **local-only** (no GitHub Actions).
+5. **Zero bloat** — one Python file for Step 1. Push notifications stay later. Morning digests stay **local-only** (no GitHub Actions).
 
 ### Hard filters after Dec 2026 calibration
 
@@ -61,7 +61,9 @@ LLM score ≥7 still requires async friendliness + CN/Worldwide viability + ongo
 | `cn_insight` | Exactly 2 plain Chinese sentences (what they do + missing firefighting skill) |
 | `cold_email_draft` | `Subject:` + 3 US-style sentences (pain → US-client/0-to-1 trust → GitHub CTA + 15-min ask) |
 
-**Not in Step 1:** `seen_jobs.json` dedupe, Feishu/Telegram push.
+Previously shown opportunities are remembered in `digests/seen_jobs.json` and left out of later digests. The same listing is shown once when it appears from more than one source, or twice in one run. Items first shown today stay on that day's digest if the run is repeated, so the page still has each of today's items once. Bounty repeats are remembered the same way in `digests/seen_bounties.json`.
+
+**Not in Step 1:** Feishu/Telegram push.
 
 ### Morning runs (local only)
 
