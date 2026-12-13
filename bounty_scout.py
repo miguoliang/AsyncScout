@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from seen_items import drop_repeats, load_seen, remember, save_seen, today_blocks
+
 ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
 HN_ITEM_URL = "https://news.ycombinator.com/item?id={}"
 REDDIT_SUBS = ("forhire", "freelance_forhire", "SideProject")
@@ -1241,6 +1243,36 @@ def heuristic_score_bounty(post: BountyPost) -> ScoredBounty:
 # --- Digest -------------------------------------------------------------------
 
 
+def render_bounty_block(item: ScoredBounty) -> str:
+    tags = ", ".join(item.post.boost_tags) or "none"
+    lines = [
+        f"## Score {item.score}/10 — [{item.post.source}] {item.post.title[:100]}",
+        "",
+        f"- **Link:** {item.post.url}",
+        f"- **Estimated budget:** {item.estimated_budget}",
+        f"- **Clarity:** {item.clarity_level}",
+        f"- **Contact:** {item.contact_info}",
+        f"- **Boost tags:** {tags}",
+        f"- **中文洞察:** {item.cn_insight}",
+        "",
+        "### Proposal draft",
+        "",
+        "```",
+        item.proposal_draft,
+        "```",
+        "",
+        "<details><summary>Original post (truncated)</summary>",
+        "",
+        "```",
+        item.post.text[:1500],
+        "```",
+        "",
+        "</details>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def render_digest(
     story: dict[str, Any],
     scored: list[ScoredBounty],
@@ -1248,6 +1280,7 @@ def render_digest(
     dropped_count: int,
     mode: str,
     source_counts: dict[str, int],
+    earlier_today: list[tuple[int, str]] | None = None,
 ) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     sources_line = ", ".join(f"{k}={v}" for k, v in sorted(source_counts.items()))
@@ -1265,7 +1298,7 @@ def render_digest(
         f"**Ingested (pre-filter counts):** {sources_line}",
         f"**Mode:** {mode}",
         f"**Pipeline:** {kept_count} passed hard filter · {dropped_count} dropped · "
-        f"{len(scored)} kept after score ≥{KEEP_SCORE}",
+        f"{len(scored) + len(earlier_today or [])} kept after score ≥{KEEP_SCORE}",
         "",
         "## Operating rules",
         "",
@@ -1274,37 +1307,17 @@ def render_digest(
         "Clear Spec → milestones; Idea Stage → paid architecture step.",
         "",
     ]
-    if not scored:
-        lines += [f"_No bounties scored ≥{KEEP_SCORE} this run._", ""]
+    blocks = [(item.score, render_bounty_block(item)) for item in scored]
+    blocks.extend(earlier_today or [])
+    blocks.sort(key=lambda row: -row[0])
+    if not blocks:
+        lines += [f"_No new bounties scored ≥{KEEP_SCORE} this run._", ""]
         return "\n".join(lines)
 
-    for i, item in enumerate(scored, 1):
-        tags = ", ".join(item.post.boost_tags) or "none"
-        lines += [
-            f"## {i}. Score {item.score}/10 — [{item.post.source}] {item.post.title[:100]}",
-            "",
-            f"- **Link:** {item.post.url}",
-            f"- **Estimated budget:** {item.estimated_budget}",
-            f"- **Clarity:** {item.clarity_level}",
-            f"- **Contact:** {item.contact_info}",
-            f"- **Boost tags:** {tags}",
-            f"- **中文洞察:** {item.cn_insight}",
-            "",
-            "### Proposal draft",
-            "",
-            "```",
-            item.proposal_draft,
-            "```",
-            "",
-            "<details><summary>Original post (truncated)</summary>",
-            "",
-            "```",
-            item.post.text[:1500],
-            "```",
-            "",
-            "</details>",
-            "",
-        ]
+    for i, (_, block) in enumerate(blocks, 1):
+        numbered = re.sub(r"^## (?:\d+\. )?Score ", f"## {i}. Score ", block, count=1)
+        lines.append(numbered.rstrip())
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1669,6 +1682,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    seen = load_seen("bounties")
+    review_day = today_shanghai()
+    kept = drop_repeats(kept, seen, review_day)
     candidates = sorted(kept, key=lambda p: (-p.boost_score, p.created_at))[: args.limit]
     api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("ASYNCSCOUT_API_KEY")
     model = args.model or DEFAULT_MODEL
@@ -1704,6 +1720,7 @@ def main(argv: list[str] | None = None) -> int:
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         out = Path("digests") / f"bounty_{day}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
+    earlier_today = today_blocks(seen, review_day)
     digest = render_digest(
         story,
         scored,
@@ -1711,9 +1728,22 @@ def main(argv: list[str] | None = None) -> int:
         dropped_count=len(dropped),
         mode=mode,
         source_counts=source_counts,
+        earlier_today=earlier_today,
     )
     out.write_text(digest, encoding="utf-8")
-    print(f"Wrote {out} ({len(scored)} bounties)", file=sys.stderr)
+    for item in scored:
+        remember(
+            seen,
+            today=review_day,
+            source=item.post.source,
+            object_id=item.post.object_id,
+            url=item.post.url,
+            title=item.post.title,
+            score=item.score,
+            block=render_bounty_block(item),
+        )
+    save_seen("bounties", seen, review_day)
+    print(f"Wrote {out} ({len(scored) + len(earlier_today)} bounties)", file=sys.stderr)
     return 0
 
 
